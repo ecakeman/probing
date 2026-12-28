@@ -227,6 +227,20 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(scheduler.run([self.target("first"), self.target("second")], emit, stop), 2)
         self.assertEqual(observed, [1_000_000, 1_000_000])
 
+    async def test_first_tick_does_not_predate_schedule_across_a_clock_boundary(self):
+        stop = asyncio.Event()
+        times = []
+
+        async def record(target, planned_ms, result):
+            times.append(planned_ms)
+            stop.set()
+
+        with (patch.object(scheduler, "time", wraps=time) as clock,
+              patch.object(scheduler, "_now_ms", side_effect=[99, 100, 100, 100])):
+            clock.time_ns.return_value = 1_000_000_000
+            await asyncio.wait_for(scheduler.run([self.target()], record, stop), 2)
+        self.assertEqual(times, [1000])
+
     async def test_budget_skips_rotate_and_keep_planned_times(self):
         targets = [self.target(name) for name in ("one", "two", "three")]
         stop = asyncio.Event()

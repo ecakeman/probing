@@ -25,7 +25,7 @@ async def run(targets, emit, stop, *, concurrency=4):
     if any(type(ms) is not int or ms <= 0 for ms in intervals):
         raise ValueError("interval_ms must be a positive integer")
 
-    due = [_now_ms()] * len(targets)
+    due = []
     turns = count()
     priority = [next(turns) for _ in targets]
     checking = set()
@@ -60,6 +60,10 @@ async def run(targets, emit, stop, *, concurrency=4):
     try:
         while not stop.is_set():
             now = _now_ms()
+            if not due:
+                # Anchor the initial tick to this same clock pair. Sampling
+                # monotonic milliseconds twice can straddle a rounding boundary.
+                due = [now] * len(targets)
             # Refresh the wall-clock conversion, never the monotonic cadence.
             epoch_offset = time.time_ns() // 1_000_000 - now
             # Only admitted targets move to the back. A full round of skips must
