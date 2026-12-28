@@ -68,10 +68,10 @@ flowchart LR
 **实际合并条件**（F-06、F-11）：
 
 - [main 规则](https://github.com/ecakeman/probing/rules/30691723) 要求 PR 与最新基线同步，解决全部评审讨论，并由 GitHub Actions 提供 `Document contract (ubuntu-24.04)` 与 `Document contract (windows-2025)` 两个成功结果。禁止删除或强推 main。单维护者期间独立复核记录写进 PR，由项目负责人检查并决定合入；平台不代替人工判断。
-- [工作流](../.github/workflows/ci.yml) 在 PR 上用基线规则检查真实分支提交、用候选规则检查合并结果；main 推送后对照前一版本复验。两端都运行 [提交差异回归用例](../.github/test_docs.py)。本地在仓库根目录执行 `python3 -I .github/test_docs.py`；提交后执行 `python3 -I .github/check_docs.py origin/main HEAD`。检查失败时修正同一条记录并重跑；基线已更新则先保留上游历史再追加自己的记录。
+- [工作流](../.github/workflows/ci.yml) 在 PR 上用基线规则检查真实分支提交、用候选规则检查合并结果；main 推送后对照前一版本复验。两端都运行 [提交差异回归用例](../.github/test_docs.py)。本地在仓库根目录执行 `python3 -I .github/test_docs.py`；提交后执行 `python3 -I .github/check_docs.py BASE HEAD`（BASE 为同步后的目标提交，通常是 `origin/main`）。检查失败时修正同一条记录并重跑；基线已更新则先保留上游历史再追加自己的记录。
 - [版本标签规则](https://github.com/ecakeman/probing/rules/30691890) 禁止改写、删除已有 `v*` 标签。当前没有发包工作流，也没有授予签名或部署权限。启用 §4.2 前还需限定版本标签创建者、验证标签指向已验收的 main 提交并配置稳定通道批准人。
 
-**组件获准开工后**：每个组件先接入真实的构建和测试，再放行相应改动。
+**组件开发**：每个组件先接入真实的构建和测试，再放行对应改动。项目负责人统一审阅处理 PR，开发执行者只提交分支和跟进 CI；禁止代为合并、代请合并、自动合并、入队、直推主线或进入 CD。若操作将自动合并或触发部署、发布，操作前停止。
 
 1. PR 工作流在 GitHub 托管的 Windows 与 Linux runner 上完成 lint、单元测试、构建及必要的集成测试；首发只测试 Windows 11 x64 与 Ubuntu 24.04 LTS amd64。
 2. 这类工作流不发布稳定包，不取得正式 release signing key，也不取得客户环境凭据。
@@ -79,19 +79,21 @@ flowchart LR
 
 公开仓库的标准 GitHub-hosted runner 当前对公开仓库免费。Release 文件的存储和下载量受托管平台政策约束，不能把“runner 免费”理解成所有 CDN 流量都没有成本。
 
-#### 4.1.1 首个组件 CI（仅批准 P1-A）
+#### 4.1.1 Probe 组件 CI 与依赖 PR
 
-项目负责人已批准产品 §10.1 的 P1-A。基线 3ead261 只允许 P0 文件，本次只改规则。下列范围在规则合入并复验成功后生效；不含采样、数据库、Client、安装包或发布。
+项目负责人已授权按产品 §10 连续开发。P1-A 的规则已在 main 复验。P1-B/C 各自交付，沿用双平台检查和独审，不能把预验冒充主线验收。
 
-- 仅允许完整的 `probe/src/{__main__,config,capabilities,diagnose}.py` 与 `probe/tests/test_probe.py`，同一实现 PR 可同步三份文档和 README，不能混改治理文件。首批只用 Python 3.12 标准库，无依赖安装。由 alert 负责，bot8 独立复核。
-- Ubuntu 24.04 amd64 必需检查运行 `/usr/bin/python3.12 -I .github/check_docs.py origin/main HEAD --probe`（本地复跑命令；CI 用对应基线及合并结果 SHA）。无 Probe 时只报告规则验证；存在时即使只改文档也从提交提取源码，检查语法、编译警告和静态导入，再用 zipapp 构建临时 `probe.pyz`。不发布构建产物。
+- P1-A 要求完整的 `probe/src/{__main__,config,capabilities,diagnose}.py` 与 `probe/tests/test_probe.py`，同一实现 PR 可同步三份文档和 README，不能混改治理文件。A 只用 Python 3.12 标准库，无依赖安装。由 alert 负责，bot8 独立复核。
+- Ubuntu 24.04 amd64 必需检查运行 `/usr/bin/python3.12 -I .github/check_docs.py BASE HEAD --probe`（本地复跑命令；CI 用对应基线及合并结果 SHA）。无 Probe 时只报告规则验证；存在时即使只改文档也从提交提取源码，检查语法、编译警告和静态导入，再用 zipapp 构建临时 `probe.pyz`。不发布构建产物。
 - 检查器显式使用 UTF-8 输出验收编号。对产物执行 unittest（从发现测试到退出，警告按错误处理，测试和自检进程的标准错误须为空），必须发现并执行全部测试，零测试、跳过、预期失败、错误、超时或提前退出都不算成功。运行 `python3.12 -I -S -B -Werror probe.pyz diagnose --json`，无配置时本机自检成功返回 `status=ok`，`checks` 中 mysql 和 smtp 均为 `not_configured`。构建或任一步失败均阻断 Ubuntu 必需检查。Windows 只验证文档和范围。
+- P1-B 在 A 上要求完整的 `probe/src/{runtime,scheduler,http_provider,storage}.py` 和 `probe/tests/{test_runtime,test_http,test_storage,test_mysql}.py`。P1-C 再要求 `probe/src/journal.py` 与 `probe/tests/{test_journal,test_replay}.py`。各批单独登记，拒绝越级、整批删除、文件缺失、混改治理以及任一测试文件零发现。
+- 从 B 起，归档额外包含按 SHA-256 锁定的 PyMySQL 1.2.4 纯 Python wheel。Ubuntu 检查按镜像摘要启动一次性 MySQL 8.4，禁用网络，仅通过临时 Unix socket 和专用测试账号验证，退出清理。无需宿主机数据库或全局安装依赖。真实回环 HTTP、隔离写库、重启与断库为 B 的检查内容，C 再验确认丢失、重放中断与容量缺口。缺驱动、库未就绪、用例未通过都阻断检查。
 - 需要回退时，未引入产品文件可另提 P0 PR 恢复旧规则；引入后先修复或回退至上一份可用实现。禁止直接删除整个组件以跳过检查；首次交付若必须整体撤回，先独立审查专门的撤回规则。
 
-1. **先验收准备工作**。核对产品 §11.5、独立复核记录和合并后运行。项目负责人明确批准具体批次，再按产品 §10.1 确定范围；同意文档不等于授权开工。
-2. **先提交规则 PR（P0）**。仅改已有治理文件和文档，写明批准范围、模块目录、构建/测试入口、工具链及验收。保持原有两项必需检查和 P0 拒绝用例；由基线和候选规则共同检查此 PR。候选规则只接纳明确批次的文件、阶段与验收编号。用正反例证明越界、缺测试、构建或测试失败均不能放行。此时无产品源码，只报规则验证结果。合入后复验，不能靠关闭保护过渡。
-3. **再提交实现 PR（获准的 P1 批次）**。首个真实 Probe 变更即在 Ubuntu 24.04 amd64 执行静态检查、构建、实际单测与本机自检；从 B 起增加隔离 MySQL 集成测试和重启测试，C 增加补交中断等故障演练。由上一步已接入的必需检查核验结果，缺入口、零测试、被跳过或失败都阻断合入。保留 Windows 的文档检查，不将其当作 Client 验收。
-4. **按证据交接**。记录基线与候选提交、实际运行链接、失败路径证据和独立复核结论。合入后复验失败则暂停，修复或另提回退 PR；保留同步历史，不删业务数据。规则回退不能先把现存合法文件挡在仓库外。
+1. **核对范围**。依据决策登记表 §5 和产品 §11.5，分清既定计划与待决范围，保留实现的技术前置。
+2. **先提交规则 PR（P0）**。仅改治理与文档，固定文件、阶段、工具链和验收；保留两项必需检查、基线与候选验证及拒绝用例。复验已有组件，新增规则不算新增组件验收。
+3. **再提交实现 PR**。无依赖时从最新 main 开始。依赖尚未合入时，以已自测、独审并通过 CI 的直接前序分支为目标，记录提交和依赖关系，每层仅追加自己的同步记录。工作流覆盖 main、`ci/probe-*`、`feat/probe-*` 目标的 PR（含更改目标）。每层验证真实分支头与拟合入结果，失败回原分支修复。规则和实现分别提交，不能捆绑。
+4. **按证据交接**。记录实际运行、失败路径、独审和回退。依赖分支只做预验；前序由项目负责人处理且 main 复验成功后，确认后续 PR 目标为最新 main，同步基线、复核实际差异并重跑双端检查，才可作为主线合入依据。若前序变化须逐层重验。复验失败暂停依赖项，修复或另提回退 PR，保留同步历史、业务记录和未确认游标。
 
 ### 4.2 正式版本发布
 
@@ -294,4 +296,4 @@ Probe 健康检查通过后不永久保留可回退版本。为在本次 Probe �
 - Ubuntu ARM64、更多发行版、LAN/VPN 直连更新。
 - 多人发布审批、额外 artifact mirrors、可选且最小化的更新结果遥测。
 
-**当前范围：** 仅批准 P1-A，按 §4.1.1 先验规则、再验实现。双端打包验证另行安排。正式更新功能开工前需完成 Client/TUF/App Installer 控制 spike、首装授权路径和 Probe helper 权限设计；正式对客户发布前需取得 Windows 发布者签名身份、运行密钥轮换/撤销演练并落实 N-1 兼容承诺。稳定版初期批准人默认是项目 owner，不再作为待决项。
+**当前范围：** 按已定计划连续提交开发 PR，按 §4.1.1 先验规则、再验实现。双端打包验证另行安排。正式更新功能开工前需完成 Client/TUF/App Installer 控制 spike、首装授权路径和 Probe helper 权限设计；正式对客户发布前需取得 Windows 发布者签名身份、运行密钥轮换/撤销演练并落实 N-1 兼容承诺。稳定版初期批准人默认是项目 owner，不再作为待决项。

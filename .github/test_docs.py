@@ -105,7 +105,7 @@ def exercise(repo):
     expect(base, proposal(row))
     expect(base, proposal(row.replace("、§11.2", "")), "Probe changes require P1-A")
     expect(base, proposal(row.replace(",R-03", "")), "Missing P1-A decision IDs")
-    extra = src / "scheduler.py"
+    extra = src / "outsider.py"
     extra.touch()
     expect(base, proposal(row), "Phase 0: only approved docs")
     extra.unlink()
@@ -114,8 +114,70 @@ def exercise(repo):
     expect(base, proposal(row), "Separate P1-A")
     shutil.copyfile(ROOT / ".github/workflows/ci.yml", ci)
 
+    # Exercise each layer against the previous committed tree. These are
+    # structural fixtures, not a substitute for executing the real Probe.
+    product = repo / "research/PROBING_PRODUCT_RESEARCH.md"
+    governance = repo / "AGENTS.md"
+    parent = snapshot(base)
+    history = original + row
+    previous = row
+    for batch, modules, tests, ids in (
+        ("P1-B", ("runtime", "scheduler", "http_provider", "storage"),
+         ("runtime", "http", "storage", "mysql"), "F-05,R-01"),
+        ("P1-C", ("journal",), ("journal", "replay"), "R-02,G-05,G-06"),
+    ):
+        record = previous.replace("P1-A", batch).replace("P1-B", batch).replace("R-03", "R-03," + ids)
+        files = [src / f"{name}.py" for name in modules]
+        files.extend(test.parent / f"test_{name}.py" for name in tests)
+        for path in files:
+            path.write_text("pass\n", encoding="utf-8")
+
+        def candidate(sync, start=parent):
+            register.write_text(history + sync, encoding="utf-8", newline="\n")
+            return snapshot(start)
+
+        unchanged = record.replace("改：§10.1 记录首批交付边界", "不变：未改变任何产品行为")
+        expect(parent, candidate(unchanged), f"First {batch}")
+        with product.open("a", encoding="utf-8") as f:
+            f.write(f"\n{batch} fixture\n")
+        valid_batch = candidate(record)
+        expect(parent, valid_batch)
+        expect(parent, candidate(record.replace(batch, "P1-A")), f"require {batch}")
+        expect(parent, candidate(record.replace("," + ids, "")), f"Missing {batch}")
+        governance.write_text("changed\n", encoding="utf-8")
+        expect(parent, candidate(record), f"Separate {batch}")
+        shutil.copyfile(ROOT / "AGENTS.md", governance)
+        files[-1].unlink()
+        expect(parent, candidate(record), f"{batch} requires all sources")
+        for path in files[:-1]:
+            path.unlink()
+        expect(valid_batch, candidate(record * 2, valid_batch), f"{batch} cannot remove")
+        if batch == "P1-B":
+            journal = src / "journal.py"
+            replay = [journal, test.parent / "test_journal.py", test.parent / "test_replay.py"]
+            for path in replay:
+                path.write_text("pass\n", encoding="utf-8")
+            expect(parent, candidate(record.replace(batch, "P1-C")), "P1-C needs the preceding")
+            for path in replay:
+                path.unlink()
+        for path in files:
+            path.write_text("pass\n", encoding="utf-8")
+        parent, history, previous = valid_batch, history + record, record
+
     if sys.platform != "linux":
         return
+    isolated = repo / "tests"
+    isolated.mkdir()
+    (isolated / "test_probe.py").write_text("import unittest\nclass Test(unittest.TestCase):\n"
+                                          "    def test_good(self): pass\n", encoding="utf-8")
+    (isolated / "test_mysql.py").write_text("pass\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", str(CHECK), "--unit"], cwd=repo, capture_output=True)
+    if not run.returncode or b"P1-B: No Probe tests discovered in test_mysql.py" not in run.stderr:
+        raise RuntimeError("Empty integration suite was not rejected")
+    shutil.rmtree(isolated)
+    for path in [*src.glob("*.py"), *test.parent.glob("*.py")]:
+        if path.name not in {"__main__.py", "config.py", "capabilities.py", "diagnose.py", "test_probe.py"}:
+            path.unlink()
     expect(base, proposal(row), "No Probe tests discovered", build=True)
     fixture = ("import unittest\nimport config\nclass Fixture(unittest.TestCase):\n"
                "    def test_import(self):\n        self.assertEqual(config.FIXTURE, 42)\n")
