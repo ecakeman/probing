@@ -135,6 +135,16 @@ def exercise(repo):
     entry.write_text('import sys\nassert sys.argv[1:] == ["diagnose", "--json"]\n'
                      'print(\'{"status":"ok","checks":{"mysql":"not_configured",'
                      '"smtp":"not_configured"}}\')\n', encoding="utf-8")
+    test.write_text("import warnings\nwarnings.warn('discovery', RuntimeWarning)\n" + fixture,
+                    encoding="utf-8")
+    expect(base, proposal(row), "RuntimeWarning: discovery", build=True)
+    test.write_text(fixture + "    async def verify(self): self.fail()\n"
+                    "    def test_bad(self): self.verify()\n", encoding="utf-8")
+    expect(base, proposal(row), "Probe subprocess emitted unexpected stderr", build=True)
+    test.write_text(fixture + "import atexit, warnings\n"
+                    "atexit.register(warnings.warn, 'shutdown', RuntimeWarning)\n", encoding="utf-8")
+    expect(base, proposal(row), "Probe subprocess emitted unexpected stderr", build=True)
+    test.write_text(fixture, encoding="utf-8")
     complete = proposal(row)
     expect(base, complete, "OSError: disk full", build=True, disk_full=True)
     register.write_text(original + row + ROW, encoding="utf-8", newline="\n")

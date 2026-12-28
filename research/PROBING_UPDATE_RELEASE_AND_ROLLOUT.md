@@ -85,7 +85,7 @@ flowchart LR
 
 - 仅允许完整的 `probe/src/{__main__,config,capabilities,diagnose}.py` 与 `probe/tests/test_probe.py`，同一实现 PR 可同步三份文档和 README，不能混改治理文件。首批只用 Python 3.12 标准库，无依赖安装。由 alert 负责，bot8 独立复核。
 - Ubuntu 24.04 amd64 必需检查运行 `/usr/bin/python3.12 -I .github/check_docs.py origin/main HEAD --probe`（本地复跑命令；CI 用对应基线及合并结果 SHA）。无 Probe 时只报告规则验证；存在时即使只改文档也从提交提取源码，检查语法、编译警告和静态导入，再用 zipapp 构建临时 `probe.pyz`。不发布构建产物。
-- 检查器显式使用 UTF-8 输出验收编号。对产物执行 unittest（运行警告按错误处理，普通 TestCase 不能用未等待的协程充数），必须发现并执行全部测试，零测试、跳过、预期失败、错误、超时或提前退出都不算成功。运行 `python3.12 -I -S -B probe.pyz diagnose --json`，无配置时本机自检成功返回 `status=ok`，`checks` 中 mysql 和 smtp 均为 `not_configured`。构建或任一步失败均阻断 Ubuntu 必需检查。Windows 只验证文档和范围。
+- 检查器显式使用 UTF-8 输出验收编号。对产物执行 unittest（从发现测试到退出，警告按错误处理，测试和自检进程的标准错误须为空），必须发现并执行全部测试，零测试、跳过、预期失败、错误、超时或提前退出都不算成功。运行 `python3.12 -I -S -B -Werror probe.pyz diagnose --json`，无配置时本机自检成功返回 `status=ok`，`checks` 中 mysql 和 smtp 均为 `not_configured`。构建或任一步失败均阻断 Ubuntu 必需检查。Windows 只验证文档和范围。
 - 需要回退时，未引入产品文件可另提 P0 PR 恢复旧规则；引入后先修复或回退至上一份可用实现。禁止直接删除整个组件以跳过检查；首次交付若必须整体撤回，先独立审查专门的撤回规则。
 
 1. **先验收准备工作**。核对产品 §11.5、独立复核记录和合并后运行。项目负责人明确批准具体批次，再按产品 §10.1 确定范围；同意文档不等于授权开工。

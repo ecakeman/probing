@@ -135,7 +135,7 @@ def run_unit_tests():
     count = suite.countTestCases()
     require(count, "No Probe tests discovered")
     # A coroutine returned from a regular TestCase is counted but never awaited.
-    result = unittest.TextTestRunner(verbosity=2, warnings="error").run(suite)
+    result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, warnings="error").run(suite)
     require(result.wasSuccessful() and not result.skipped and not result.expectedFailures
             and result.testsRun == count, "Probe tests failed, skipped or incomplete")
     print("Probe tests complete")
@@ -166,18 +166,27 @@ def build_probe(head, root):
     zipapp.create_archive(root / "src", root / "probe.pyz")
 
 
+def run_checked(root, *args, timeout):
+    # Enable strict warnings before imports. Unraisable exceptions (including
+    # coroutine cleanup at interpreter shutdown) may only be visible on stderr.
+    command = [sys.executable, "-I", "-S", "-B", "-Werror", *args]
+    proc = subprocess.run(command, cwd=root, capture_output=True, timeout=timeout)
+    if proc.returncode or proc.stderr:
+        sys.stderr.buffer.write(proc.stdout + proc.stderr)
+        proc.check_returncode()
+        raise SystemExit("Probe subprocess emitted unexpected stderr")
+    return proc.stdout
+
+
 def verify_probe(head):
     require(sys.version_info[:2] == (3, 12), "P1-A requires Python 3.12")
-    python = [sys.executable, "-I", "-S", "-B"]
     with tempfile.TemporaryDirectory() as tmp:
         build_probe(head, Path(tmp))
-        tests = subprocess.run([*python, str(Path(__file__).resolve()), "--unit"],
-                               cwd=tmp, stdout=subprocess.PIPE, timeout=60, check=True)
-        require(tests.stdout.splitlines()[-1:] == [b"Probe tests complete"],
+        tests = run_checked(tmp, str(Path(__file__).resolve()), "--unit", timeout=60)
+        require(tests.splitlines()[-1:] == [b"Probe tests complete"],
                 "Probe test runner did not complete")
-        checkup = subprocess.run([*python, "probe.pyz", "diagnose", "--json"],
-                                 cwd=tmp, stdout=subprocess.PIPE, timeout=10, check=True)
-        report = json.loads(checkup.stdout)
+        sys.stdout.buffer.write(tests)
+        report = json.loads(run_checked(tmp, "probe.pyz", "diagnose", "--json", timeout=10))
         require(isinstance(report, dict) and report.get("status") == "ok"
                 and report.get("checks") == {"mysql": "not_configured", "smtp": "not_configured"},
                 "Invalid offline self-check result")
