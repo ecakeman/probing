@@ -87,14 +87,16 @@ def check(base, head):
         prefix = "改：" if edited else "不变："
         detail = note.removeprefix(prefix)
         reason = re.sub(r"§\d+(?:\.\d+)*", "", detail)
-        require(note.startswith(prefix) and len(re.findall(r"\w", reason)) >= 6,
+        require(note.startswith(prefix) and sum(c.isalnum() for c in reason) >= 6,
                 f"{path}: explain actual impact with {prefix}")
         if edited:
             require(re.match(r"§\d", detail), f"{path}: cite the changed section after 改：")
-            headings = set(re.findall(r"^#{2,4} (\d+(?:\.\d+)*)\.? ", after, re.M))
-            sections = set(re.findall(r"§(\d+(?:\.\d+)*)", detail))
-            require(sections <= headings, f"{path}: referenced section does not exist")
-    require(len(clean(evidence)) >= 8, "Provide a reproducible check or evidence")
+        headings = set(re.findall(r"^#{2,4} (\d+(?:\.\d+)*)\.? ", after, re.M))
+        sections = re.findall(r"§(\d+(?:\.\d+)*)", detail)
+        require(len(sections) == detail.count("§") and set(sections) <= headings,
+                f"{path}: referenced section does not exist")
+    require(len(clean(evidence)) >= 8 and any(c.isalnum() for c in evidence),
+            "Provide a reproducible check or evidence")
     if changed & CI_FILES:
         require("F-11" in referenced and impact[2].startswith("改："),
                 "CI changes must cite F-11 and update the release contract")
