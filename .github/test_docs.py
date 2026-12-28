@@ -24,10 +24,21 @@ def exercise(repo):
         flags = [v for parent in parents for v in ("-p", parent)]
         return git("commit-tree", git("write-tree"), "-m", "fixture", *flags)
 
-    def expect(start, end, error=None):
-        run = subprocess.run([sys.executable, "-I", str(CHECK), start, end], cwd=repo,
+    def expect(start, end, error=None, *, build=False, disk_full=False):
+        flags = ["--probe"] if build else []
+        runner = [sys.executable, "-I"]
+        if disk_full:
+            runner.extend(["-c", "import runpy, sys, unittest.mock as m\n"
+                           "sys.argv.pop(0)\n"
+                           "with m.patch('zipapp.create_archive', side_effect=OSError('disk full')):\n"
+                           "    runpy.run_path(sys.argv[0], run_name='__main__')"])
+        run = subprocess.run([*runner, str(CHECK), start, end, *flags], cwd=repo,
                              capture_output=True, encoding="utf-8", errors="replace")
         if error is None and run.returncode == 0:
+            if "P1-A document sync passed" in run.stdout and "§11.1、§11.2" not in run.stdout:
+                raise RuntimeError("Missing UTF-8 acceptance references")
+            if build and "P1-A static checks, zipapp build" not in run.stdout:
+                raise RuntimeError("Missing component result")
             return
         if error and run.returncode == 1 and error in run.stderr:
             return
@@ -35,7 +46,7 @@ def exercise(repo):
 
     git("init", "-q", "-b", "main")
     for filename in ("README.md", "AGENTS.md", ".gitattributes", ".github/check_docs.py",
-                     ".github/workflows/ci.yml"):
+                     ".github/test_docs.py", ".github/workflows/ci.yml"):
         (repo / filename).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / filename, repo / filename)
     shutil.copytree(ROOT / "research", repo / "research")
@@ -67,6 +78,82 @@ def exercise(repo):
     expect(base, proposal(updated.replace("§4.1", "§4.1、§99")), "section does not exist")
     (repo / "outside-phase-zero").touch()
     expect(base, proposal(updated), "Phase 0: only approved docs")
+    (repo / "outside-phase-zero").unlink()
+    shutil.copyfile(ROOT / "research" / release.name, release)
+    shutil.copyfile(ROOT / "README.md", repo / "README.md")
+
+    # Temporary CI fixtures only. Never import or execute a working-tree Probe.
+    row = ROW.replace("P0", "P1-A").replace("§11.5", "§11.1、§11.2").replace(
+        "F-06, F-11", "F-01,F-02,F-03,F-06,F-11,R-03")
+    expect(base, proposal(row), "Only Probe changes")
+    src = repo / "probe/src"
+    src.mkdir(parents=True)
+    test = repo / "probe/tests/test_probe.py"
+    test.parent.mkdir()
+    for module in ("config", "diagnose", "capabilities"):
+        (src / f"{module}.py").write_text("FIXTURE = 42\n", encoding="utf-8")
+    expect(base, proposal(row), "P1-A requires all sources")
+    entry = src / "__main__.py"
+    entry.write_text("pass\n", encoding="utf-8")
+    expect(base, proposal(row), "P1-A requires all sources")
+    test.write_text("pass\n", encoding="utf-8")
+    expect(base, proposal(ROW), "Probe changes require P1-A")
+    expect(base, proposal(row), "First P1-A delivery must update product docs")
+    with (repo / "research/PROBING_PRODUCT_RESEARCH.md").open("a", encoding="utf-8") as f:
+        f.write("\nFixture delivery\n")
+    row = row.replace("不变：未改变任何产品行为", "改：§10.1 记录首批交付边界")
+    expect(base, proposal(row))
+    expect(base, proposal(row.replace("、§11.2", "")), "Probe changes require P1-A")
+    expect(base, proposal(row.replace(",R-03", "")), "Missing P1-A decision IDs")
+    extra = src / "scheduler.py"
+    extra.touch()
+    expect(base, proposal(row), "Phase 0: only approved docs")
+    extra.unlink()
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text("changed\n", encoding="utf-8")
+    expect(base, proposal(row), "Separate P1-A")
+    shutil.copyfile(ROOT / ".github/workflows/ci.yml", ci)
+
+    if sys.platform != "linux":
+        return
+    expect(base, proposal(row), "No Probe tests discovered", build=True)
+    fixture = ("import unittest\nimport config\nclass Fixture(unittest.TestCase):\n"
+               "    def test_import(self):\n        self.assertEqual(config.FIXTURE, 42)\n")
+    for method in ("def test_bad(self): self.fail()",
+                   "def test_bad(self): self.skipTest('fixture')",
+                   "async def test_bad(self): self.fail()",
+                   "def test_bad(self): yield self.fail()"):
+        test.write_text(fixture + f"    {method}\n", encoding="utf-8")
+        expect(base, proposal(row), "Probe tests failed, skipped or incomplete", build=True)
+    test.write_text(fixture, encoding="utf-8")
+    for source, error in (("invalid : :", "SyntaxError"),
+                          ("import external_fixture", "Undeclared import"),
+                          ("raise SystemExit(2)", "non-zero exit status 2"),
+                          ("print('{}')", "Invalid offline self-check result")):
+        entry.write_text(source + "\n", encoding="utf-8")
+        expect(base, proposal(row), error, build=True)
+    entry.write_text('import sys\nassert sys.argv[1:] == ["diagnose", "--json"]\n'
+                     'print(\'{"status":"ok","checks":{"mysql":"not_configured",'
+                     '"smtp":"not_configured"}}\')\n', encoding="utf-8")
+    test.write_text("import warnings\nwarnings.warn('discovery', RuntimeWarning)\n" + fixture,
+                    encoding="utf-8")
+    expect(base, proposal(row), "RuntimeWarning: discovery", build=True)
+    test.write_text(fixture + "    async def verify(self): self.fail()\n"
+                    "    def test_bad(self): self.verify()\n", encoding="utf-8")
+    expect(base, proposal(row), "Probe subprocess emitted unexpected stderr", build=True)
+    test.write_text(fixture + "import atexit, warnings\n"
+                    "atexit.register(warnings.warn, 'shutdown', RuntimeWarning)\n", encoding="utf-8")
+    expect(base, proposal(row), "Probe subprocess emitted unexpected stderr", build=True)
+    test.write_text(fixture, encoding="utf-8")
+    complete = proposal(row)
+    expect(base, complete, "OSError: disk full", build=True, disk_full=True)
+    register.write_text(original + row + ROW, encoding="utf-8", newline="\n")
+    expect(complete, snapshot(complete), build=True)
+    entry.unlink()  # The approved snapshot must still build independently of this checkout.
+    expect(base, complete, build=True)
+    expect(complete, snapshot(complete), "P1-A requires all sources")
+    shutil.rmtree(repo / "probe")
+    expect(complete, snapshot(complete), "P1-A cannot remove the entire component")
 
 
 if __name__ == "__main__":

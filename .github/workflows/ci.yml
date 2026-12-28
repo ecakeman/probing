@@ -31,11 +31,14 @@ jobs:
           PYTHONUTF8: '1'
         run: |
           set -euo pipefail
-          py=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then py=python; fi
+          case "$RUNNER_OS" in
+            Linux) py=/usr/bin/python3.12; checks=(--probe) ;;
+            Windows) py=python; checks=() ;;
+            *) exit 1 ;;
+          esac
           if [[ "$BASE" != 0000000000000000000000000000000000000000 ]]; then
             git show "$BASE:.github/check_docs.py" | "$py" -I - "$BASE" "$HEAD_SHA"
             git diff --check "$BASE" "$GITHUB_SHA"
           fi
-          "$py" -I .github/check_docs.py "$BASE" "$GITHUB_SHA"
+          "$py" -I .github/check_docs.py "$BASE" "$GITHUB_SHA" "${checks[@]}"
           "$py" -I .github/test_docs.py
