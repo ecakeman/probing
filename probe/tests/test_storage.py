@@ -98,7 +98,7 @@ class StorageTest(unittest.TestCase):
         first = self.sample(1)
         self.store.append(first)
         self.store.append(dict(reversed(first.items())))
-        changes = ({"reason": "changed"}, {"sequence": 2}, {"observation_id": str(uuid4())},
+        changes = ({"revision": 2}, {"reason": "changed"}, {"sequence": 2}, {"observation_id": str(uuid4())},
                    {"service_id": "site"}, {"http_status": None}, {"planned_ms": 1})
         with self.assertLogs("storage.audit", level="WARNING") as audit:
             for change in changes:
@@ -152,17 +152,19 @@ class StorageTest(unittest.TestCase):
                                json=True, init_db=False)
 
         async def collide(config, sequence, previous, store, output):
-            store.append(first | {"sequence": sequence + 1})
+            store.append(first | mutation)
 
         with (patch.object(runtime, "bindings", return_value=(plan, "config", db)),
               patch.dict(os.environ, PROBING_MYSQL_PASSWORD=self.options["password"]),
               patch.object(runtime, "watch", collide), patch("sys.stdout", new_callable=io.StringIO),
               patch("sys.stderr", new_callable=io.StringIO) as stream):
-            with self.assertRaises(Rejected) as rejection:
-                runtime.serve(args)
-        self.assertEqual(rejection.exception.code, "observation_conflict")
-        self.assertIn("observation_id=" + first["observation_id"], stream.getvalue())
-        self.assertIn("sequence=2", stream.getvalue())
+            for mutation in ({"sequence": 2}, {"revision": 2}):
+                with self.subTest(mutation=mutation), self.assertRaises(Rejected) as rejection:
+                    runtime.serve(args)
+                self.assertEqual(rejection.exception.code, "observation_conflict")
+        self.assertEqual(stream.getvalue().splitlines(), [
+            f"observation_conflict observation_id={first['observation_id']} sequence={seq}"
+            for seq in (2, 1)])
         self.assertNotIn(self.options["password"], stream.getvalue())
         self.assertEqual(self.state()["observation_count"], 1)
 

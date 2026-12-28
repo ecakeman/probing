@@ -75,6 +75,12 @@ _INSERT = f"""INSERT INTO observations ({_COLUMNS}) VALUES (
 )"""
 
 
+def _observation_conflict(sample):
+    _audit.warning("observation_conflict observation_id=%s sequence=%s",
+                   sample["observation_id"], sample["sequence"])
+    return Conflict("observation_conflict")
+
+
 def _record_target(targets, sample):
     """Advance each cursor independently, even if delivery is out of order."""
     target = targets.setdefault(sample["target_id"], {})
@@ -169,7 +175,7 @@ class Store:
                               WHERE probe_id = %s FOR UPDATE""", (probe_id,))
             current = cursor.fetchone()
             if not current or sample["revision"] > current["active_revision"]:
-                raise Conflict("observation_conflict")
+                raise _observation_conflict(sample)
             try:
                 cursor.execute(_INSERT, sample)
             except pymysql.IntegrityError as error:
@@ -179,11 +185,9 @@ class Store:
                                    (sample["observation_id"],))
                     if cursor.fetchone() == sample:
                         return
-                    _audit.warning("observation_conflict observation_id=%s sequence=%s",
-                                   sample["observation_id"], sample["sequence"])
                 elif error.args[0] != ER.NO_REFERENCED_ROW_2:
                     raise
-                raise Conflict("observation_conflict") from None
+                raise _observation_conflict(sample) from None
 
             # Late revisions contribute to the restart cursor, never to active target health.
             cursor.execute("""UPDATE probe_status SET last_sequence = GREATEST(last_sequence, %s),
