@@ -35,6 +35,8 @@ def exercise(repo):
         run = subprocess.run([*runner, str(CHECK), start, end, *flags], cwd=repo,
                              capture_output=True, encoding="utf-8", errors="replace")
         if error is None and run.returncode == 0:
+            if "P1-A document sync passed" in run.stdout and "§11.1、§11.2" not in run.stdout:
+                raise RuntimeError("Missing UTF-8 acceptance references")
             if build and "P1-A static checks, zipapp build" not in run.stdout:
                 raise RuntimeError("Missing component result")
             return
@@ -117,8 +119,11 @@ def exercise(repo):
     expect(base, proposal(row), "No Probe tests discovered", build=True)
     fixture = ("import unittest\nimport config\nclass Fixture(unittest.TestCase):\n"
                "    def test_import(self):\n        self.assertEqual(config.FIXTURE, 42)\n")
-    for failure in ("self.fail()", "self.skipTest('fixture')"):
-        test.write_text(fixture + f"    def test_bad(self):\n        {failure}\n", encoding="utf-8")
+    for method in ("def test_bad(self): self.fail()",
+                   "def test_bad(self): self.skipTest('fixture')",
+                   "async def test_bad(self): self.fail()",
+                   "def test_bad(self): yield self.fail()"):
+        test.write_text(fixture + f"    {method}\n", encoding="utf-8")
         expect(base, proposal(row), "Probe tests failed, skipped or incomplete", build=True)
     test.write_text(fixture, encoding="utf-8")
     for source, error in (("invalid : :", "SyntaxError"),

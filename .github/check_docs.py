@@ -134,7 +134,8 @@ def run_unit_tests():
     suite = unittest.TestLoader().discover("tests")
     count = suite.countTestCases()
     require(count, "No Probe tests discovered")
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    # A coroutine returned from a regular TestCase is counted but never awaited.
+    result = unittest.TextTestRunner(verbosity=2, warnings="error").run(suite)
     require(result.wasSuccessful() and not result.skipped and not result.expectedFailures
             and result.testsRun == count, "Probe tests failed, skipped or incomplete")
     print("Probe tests complete")
@@ -184,6 +185,9 @@ def verify_probe(head):
 
 
 if __name__ == "__main__":
+    # -I ignores PYTHONUTF8; Windows pipes otherwise default to the local code page.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     if sys.argv[1:] == ["--unit"]:
         run_unit_tests()
     else:
