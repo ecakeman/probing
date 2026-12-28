@@ -44,6 +44,8 @@ async def run(targets, emit, stop, *, concurrency=4):
         else:
             result = {"status": "SKIPPED", "reason": "concurrency_limit",
                       "http_status": None, "duration_ms": 0}
+        # Capture completion before a slow DB writer can delay this result.
+        result = {**result, "observed_ms": time.time_ns() // 1_000_000}
         # The sink can assign probe-wide sequences without concurrent writes.
         async with output:
             if not stop.is_set():

@@ -199,6 +199,34 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(scheduler.run(targets, emit, stop, concurrency=2), 2)
         self.assertEqual(seen, [("fast", "HEALTHY"), ("slow", "HEALTHY")])
 
+    async def test_slow_writer_does_not_retimestamp_completed_observations(self):
+        stop = asyncio.Event()
+        writer_busy = asyncio.Event()
+        second_complete = asyncio.Event()
+        observed = []
+        wall_ms = 1_000_000
+
+        async def check(target):
+            if target["target_id"] == "second":
+                await writer_busy.wait()
+                second_complete.set()
+            return {"status": "HEALTHY", "reason": "http_ok", "http_status": 200, "duration_ms": 0}
+
+        async def emit(target, planned_ms, result):
+            nonlocal wall_ms
+            observed.append(result["observed_ms"])
+            if target["target_id"] == "first":
+                writer_busy.set()
+                await second_complete.wait()
+                wall_ms += 2000
+            else:
+                stop.set()
+
+        with patch.object(scheduler, "time", wraps=time) as clock, patch.object(http_provider, "check", check):
+            clock.time_ns.side_effect = lambda: wall_ms * 1_000_000
+            await asyncio.wait_for(scheduler.run([self.target("first"), self.target("second")], emit, stop), 2)
+        self.assertEqual(observed, [1_000_000, 1_000_000])
+
     async def test_budget_skips_rotate_and_keep_planned_times(self):
         targets = [self.target(name) for name in ("one", "two", "three")]
         stop = asyncio.Event()
@@ -221,6 +249,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([name for _, name, r in rows if r["status"] == "HEALTHY"],
                               ["one", "two", "three"])
         for _, _, result in rows:
+            self.assertIsInstance(result.pop("observed_ms"), int)
             if result["status"] != "HEALTHY":
                 self.assertEqual(result, {"status": "SKIPPED", "reason": "concurrency_limit",
                                           "http_status": None, "duration_ms": 0})

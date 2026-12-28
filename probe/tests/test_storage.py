@@ -1,16 +1,20 @@
 """Storage contract against the isolated MySQL socket supplied by the CI gate."""
 
+import io
 import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import pymysql
 
+import runtime
 import storage
+from config import Rejected
 
 
 class StorageTest(unittest.TestCase):
@@ -136,6 +140,31 @@ class StorageTest(unittest.TestCase):
             self.assertEqual(target["last_valid_status"], "UNHEALTHY")
             self.assertEqual(target["last_success_ms"], ok["observed_ms"])
             self.assertEqual(state["last_success_ms"], ok["observed_ms"])
+
+    def test_foreground_service_audits_id_and_sequence_on_collision(self):
+        # Real MySQL conflict, captured at the CLI stream without installing a test logger.
+        first = self.sample(1)
+        plan = {"probe_id": self.probe, "revision": 1, "targets": []}
+        self.store.activate(self.probe, 1, "config", plan)
+        self.store.append(first)
+        db = {k: v for k, v in self.options.items() if k != "password"}
+        args = SimpleNamespace(config="candidate", policy=["policy"], local=["local"],
+                               json=True, init_db=False)
+
+        async def collide(config, sequence, previous, store, output):
+            store.append(first | {"sequence": sequence + 1})
+
+        with (patch.object(runtime, "bindings", return_value=(plan, "config", db)),
+              patch.dict(os.environ, PROBING_MYSQL_PASSWORD=self.options["password"]),
+              patch.object(runtime, "watch", collide), patch("sys.stdout", new_callable=io.StringIO),
+              patch("sys.stderr", new_callable=io.StringIO) as stream):
+            with self.assertRaises(Rejected) as rejection:
+                runtime.serve(args)
+        self.assertEqual(rejection.exception.code, "observation_conflict")
+        self.assertIn("observation_id=" + first["observation_id"], stream.getvalue())
+        self.assertIn("sequence=2", stream.getvalue())
+        self.assertNotIn(self.options["password"], stream.getvalue())
+        self.assertEqual(self.state()["observation_count"], 1)
 
     def test_reverse_delivery_fills_each_target_cursor_separately(self):
         self.store.activate(self.probe, 1, "one", {})

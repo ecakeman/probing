@@ -1,5 +1,6 @@
 """Exercise the boundary between offline validation and an active schedule."""
 
+import io
 import json
 import os
 import socket
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from config import Rejected
-from runtime import History, bindings, serve
+from runtime import History, bindings, report, serve
 
 
 class RuntimeTest(unittest.TestCase):
@@ -79,12 +80,26 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(rejection.exception.code, "already_running")
             store.assert_not_called()
 
+    def test_delayed_health_and_last_valid_failure_in_default_output(self):
+        history = History({})
+        late = history.record(dict(observed_ms=100, status="HEALTHY", stale_ms=500), 2100)
+        self.assertEqual((late["last_success_ms"], late["freshness"]), (100, "STALE"))
+        history.record(dict(observed_ms=2200, status="UNHEALTHY", stale_ms=500), 2200)
+        sample = dict(observed_ms=2300, status="UNAVAILABLE", stale_ms=500)
+        event = dict(event="observation", target_id="api", observation_id="test", sequence=3,
+                     reason="timeout", database="OK", unconfirmed=0, **sample, **history.record(sample, 2300))
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            report(event, False)
+        self.assertIn("UNAVAILABLE (timeout)", output.getvalue())
+        self.assertIn("最近有效 UNHEALTHY", output.getvalue())
+        self.assertIn("最近成功时间(ms) 100", output.getvalue())
+
     def test_skips_and_timeouts_cannot_refresh_history(self):
         history = History({})
         for now, status, expected in ((1, "HEALTHY", "FRESH"), (5, "UNHEALTHY", "FRESH"),
                                       (6, "UNAVAILABLE", "FRESH"), (15, "SKIPPED", "STALE"),
                                       (0, "UNAVAILABLE", "STALE")):
-            state = history.record(dict(observed_ms=now, status=status, stale_ms=10))
+            state = history.record(dict(observed_ms=now, status=status, stale_ms=10), now)
             self.assertEqual(state["last_success_ms"], 1)
             self.assertEqual(state["freshness"], expected)
         self.assertEqual(state["last_valid_status"], "UNHEALTHY")

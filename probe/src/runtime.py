@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -63,7 +64,8 @@ def report(event, as_json):
         print(f"已激活 {event['probe_id']} 配置版本 {event['revision']} · {event['config_hash']}", flush=True)
     elif event["event"] == "observation":
         print(f"{event['target_id']} #{event['sequence']} {event['status']} ({event['reason']}) "
-              f"· {event['freshness']} · 最近成功时间(ms) {event['last_success_ms']} "
+              f"· 最近有效 {event['last_valid_status'] or '未知'} · {event['freshness']} "
+              f"· 最近成功时间(ms) {event['last_success_ms']} "
               f"· MySQL {event['database']} · 未确认 {event['unconfirmed']} "
               f"· {event['observation_id']}", flush=True)
     else:
@@ -78,13 +80,12 @@ class History:
         self.status = previous.get("last_valid_status")
         self.success = previous.get("last_success_ms")
 
-    def record(self, sample):
-        now = sample["observed_ms"]
+    def record(self, sample, now):
         if sample["status"] in ("HEALTHY", "UNHEALTHY"):
-            self.valid_at = now
+            self.valid_at = sample["observed_ms"]
             self.status = sample["status"]
             if self.status == "HEALTHY":
-                self.success = now
+                self.success = self.valid_at
         fresh = self.valid_at is not None and 0 <= now - self.valid_at < sample["stale_ms"]
         return {"last_valid_status": self.status, "last_success_ms": self.success,
                 "last_valid_ms": self.valid_at, "freshness": "FRESH" if fresh else "STALE"}
@@ -104,16 +105,14 @@ async def watch(config, sequence, previous, store, output):
 
     async def emit(target, planned_ms, result):
         nonlocal sequence, unconfirmed, failures, retry_at
-        observed_ms = time.time_ns() // 1_000_000
         sequence += 1
         sample = {
             "observation_id": str(uuid.uuid4()), "probe_id": config["probe_id"],
             "sequence": sequence, "revision": config["revision"],
             "service_id": target["service_id"], "target_id": target["target_id"],
-            "planned_ms": planned_ms, "observed_ms": observed_ms,
+            "planned_ms": planned_ms,
             "stale_ms": target["stale_ms"], **result,
         }
-        summary = histories[target["target_id"]].record(sample)
         committed = False
         if loop.time() >= retry_at:
             try:
@@ -126,6 +125,7 @@ async def watch(config, sequence, previous, store, output):
                 committed = True
         if not committed:
             unconfirmed += 1
+        summary = histories[target["target_id"]].record(sample, time.time_ns() // 1_000_000)
         output({"event": "observation", **sample, **summary, "committed": committed,
                 "database": "OK" if committed else "DB_DEGRADED", "unconfirmed": unconfirmed})
 
@@ -155,6 +155,9 @@ def serve(args):
         except OSError:
             raise Rejected("local.probe_id", "already_running", "无法取得本机探针的单实例锁") from None
         store = storage.Store(**db, password=password)
+        audit = logging.getLogger("storage.audit")
+        sink = logging.StreamHandler()
+        audit.addHandler(sink)
         try:
             if args.init_db:
                 store.initialize()
@@ -169,5 +172,7 @@ def serve(args):
             output({"event": "startup", "status": "DB_DEGRADED", "activated": None})
             return 1
         finally:
+            audit.removeHandler(sink)
+            sink.close()
             store.close()
     return 0
