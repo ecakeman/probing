@@ -38,3 +38,4 @@ jobs:
             git diff --check "$BASE" "$GITHUB_SHA"
           fi
           "$py" -I .github/check_docs.py "$BASE" "$GITHUB_SHA"
+          "$py" -I .github/test_docs.py
