@@ -90,8 +90,10 @@ def _integer(value, at, bounds):
     low, high = bounds
     if type(value) is not int:
         raise Rejected(at, "invalid_type", "需要整数")
-    if not low <= value <= high:
-        raise Rejected(at, "out_of_range", f"必须在 {low} 至 {high} 之间")
+    if value < low:
+        raise Rejected(at, "out_of_range", "低于允许的下限")
+    if value > high:
+        raise Rejected(at, "out_of_range", "超过允许的上限")
 
 
 def _targets(doc, source, fields):

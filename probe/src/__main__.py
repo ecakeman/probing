@@ -48,7 +48,7 @@ def run(args):
 
 
 def display(report):
-    print(f"Probe {report['version']} · 仅离线预检 · 不执行采样")
+    print(f"Probe {report['version']} · 格式版本 {report['schema_version']} · 仅离线预检 · 不执行采样")
     print("可校验：" + ", ".join(report["validation_providers"]))
     if "runtime" in report:
         runtime = report["runtime"]

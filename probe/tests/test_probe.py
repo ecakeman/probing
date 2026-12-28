@@ -84,6 +84,10 @@ class ProbeTest(unittest.TestCase):
 
     def test_capability_and_diagnostic_scope(self):
         caps = self.cli("capabilities")
+        output, err = self.cli("capabilities", as_json=False)
+        self.assertEqual(err, "")
+        self.assertIn(f"格式版本 {caps['schema_version']}", output)
+        self.assertIn(caps["version"], output)
         self.assertEqual(caps["validation_providers"], ["http"])
         self.assertEqual(caps["sampling_providers"], [])
         self.assertTrue(caps["offline"])
@@ -117,6 +121,24 @@ class ProbeTest(unittest.TestCase):
         self.config_doc["targets"] = [self.request]
         self.save()
         self.reject("out_of_range", "config.targets[0].timeout_ms")
+
+    def test_budget_errors_do_not_disclose_either_input(self):
+        for key, candidate, limit, direction in (
+            ("timeout_ms", 2001, 2000, "超过"), ("interval_ms", 4999, 5000, "低于"),
+            ("evidence_bytes", 513, 512, "超过"),
+        ):
+            with self.subTest(key=key):
+                self.config_doc["targets"] = [{**self.request, key: candidate}]
+                self.save()
+                args = ("validate", self.config, "--policy", self.policy)
+                error = self.cli(*args, exit_code=2)
+                out, err = self.cli(*args, exit_code=2, as_json=False)
+                self.assertEqual(out, "")
+                for text in (json.dumps(error, ensure_ascii=False), err):
+                    self.assertIn(direction, text)
+                    self.assertIn("config.targets[0]." + key, text)
+                    self.assertNotIn(str(candidate), text)
+                    self.assertNotIn(str(limit), text)
 
     def test_no_partial_approval_or_policy_override(self):
         self.config_doc["targets"].append({**self.request, "target_id": SECRET})
