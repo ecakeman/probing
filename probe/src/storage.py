@@ -143,7 +143,12 @@ class Store:
                             yield cursor
                         db.commit()
                     except BaseException:
-                        db.rollback()
+                        # Preserve the domain exception (especially Conflict)
+                        # even if rollback/close loses the socket concurrently.
+                        try:
+                            db.rollback()
+                        except BaseException:
+                            pass
                         raise
         # PyMySQL can also raise RuntimeError for a missing authentication dependency.
         except (pymysql.MySQLError, OSError, UnicodeError, RuntimeError):
