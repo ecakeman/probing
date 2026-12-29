@@ -345,7 +345,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.assertEqual((event["probe_id"], event["target_id"], event["service_id"],
                           event["revision"], event["stale_ms"]),
                          (PROBE_ID, "health-1", "api", 7, 3000))
-        self.assertGreaterEqual(event["observed_ms"], event["planned_ms"])
+        # Wall-clock corrections can move UTC observed time before the planned
+        # timestamp; cadence ordering is asserted by the monotonic scheduler.
         self.assertLessEqual(event["observed_ms"], epoch_ms() + 1000)
         self.assertGreaterEqual(event["duration_ms"], 0)
         self.assertLess(event["duration_ms"], INTERVAL_MS)
