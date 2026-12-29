@@ -167,7 +167,7 @@ class StorageTest(unittest.TestCase):
         pool_holder = [None]
 
         async def replay_scheduler(targets, emit, stop):
-            for reason in reasons:
+            for index, reason in enumerate(reasons):
                 observed = time.time_ns() // 1_000_000
                 await emit(targets[0], observed - 10, {
                     "status": "SKIPPED", "reason": reason, "http_status": None,
@@ -176,7 +176,7 @@ class StorageTest(unittest.TestCase):
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
                     self.cursor.execute("SELECT observation_id FROM observations WHERE probe_id=%s AND `sequence`=%s",
-                                        (self.probe, 1 + len(output)))
+                                        (self.probe, 2 + index))
                     pending = await asyncio.wrap_future(pool_holder[0].submit(queue_holder[0].stats, observed))
                     if self.cursor.fetchone() and pending["pending"] == 0:
                         break

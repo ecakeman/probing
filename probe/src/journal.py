@@ -275,6 +275,8 @@ class Journal:
             fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
             fd = None
+        except OSError:
+            raise JournalError("blocked_marker_write") from None
         if fd is not None:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
