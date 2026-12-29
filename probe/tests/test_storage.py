@@ -1,8 +1,10 @@
 """Storage contract against the isolated MySQL socket supplied by the CI gate."""
 
+import asyncio
 import io
 import json
 import os
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -129,9 +131,15 @@ class StorageTest(unittest.TestCase):
         bad = self.sample(2, status="UNHEALTHY", reason="http_status", http_status=503)
         self.store.append(ok)
         self.store.append(bad)
-        for index, (status, reason) in enumerate((("UNAVAILABLE", "timeout"), ("SKIPPED", "budget")), 3):
-            attempt = self.sample(index, status=status, reason=reason, http_status=None)
+        for index, (status, reason) in enumerate((("UNAVAILABLE", "timeout"),
+                                                 ("SKIPPED", "target_busy"),
+                                                 ("SKIPPED", "concurrency_limit")), 3):
+            attempt = self.sample(index, status=status, reason=reason, http_status=None,
+                                  duration_ms=0 if status == "SKIPPED" else 10)
             self.store.append(attempt)
+            self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations"
+                               " WHERE observation_id = %s", (attempt["observation_id"],))
+            self.assertEqual(self.cursor.fetchone(), (status, reason, None, attempt["duration_ms"]))
             state = self.state()
             target = state["target_status"]["Api"]
             self.assertEqual(target["last_attempt_ms"], attempt["observed_ms"])
@@ -140,6 +148,48 @@ class StorageTest(unittest.TestCase):
             self.assertEqual(target["last_valid_status"], "UNHEALTHY")
             self.assertEqual(target["last_success_ms"], ok["observed_ms"])
             self.assertEqual(state["last_success_ms"], ok["observed_ms"])
+
+    def test_runtime_persists_skipped_reason_and_preserves_valid_history(self):
+        config = {"probe_id": self.probe, "revision": 1, "targets": [{
+            "target_id": "Api", "service_id": "Site", "stale_ms": 10_000,
+            "budget": {"interval_ms": 1000},
+        }]}
+        self.store.activate(self.probe, 1, "one", config)
+        healthy = self.sample(1)
+        self.store.append(healthy)
+        previous = self.store.history(self.probe, 1)
+        output = []
+        reasons = ("target_busy", "concurrency_limit")
+
+        async def replay_scheduler(targets, emit, stop):
+            for reason in reasons:
+                observed = time.time_ns() // 1_000_000
+                await emit(targets[0], observed - 10, {
+                    "status": "SKIPPED", "reason": reason, "http_status": None,
+                    "duration_ms": 0, "observed_ms": observed,
+                })
+
+        with patch("scheduler.run", replay_scheduler):
+            asyncio.run(runtime.watch(config, 1, previous, self.store, output.append))
+
+        self.assertEqual([event["reason"] for event in output], list(reasons))
+        self.assertEqual([event["last_valid_status"] for event in output], ["HEALTHY"] * 2)
+        self.assertEqual([event["last_success_ms"] for event in output],
+                         [healthy["observed_ms"]] * 2)
+        self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations"
+                           " WHERE probe_id = %s ORDER BY `sequence`", (self.probe,))
+        self.assertEqual(self.cursor.fetchall(), [
+            ("HEALTHY", "ok", 200, 10),
+            ("SKIPPED", "target_busy", None, 0),
+            ("SKIPPED", "concurrency_limit", None, 0),
+        ])
+        state = self.state()
+        target = state["target_status"]["Api"]
+        self.assertEqual(target["last_reason"], "concurrency_limit")
+        self.assertEqual(target["last_valid_status"], "HEALTHY")
+        self.assertEqual(target["last_valid_ms"], healthy["observed_ms"])
+        self.assertEqual(target["last_success_ms"], healthy["observed_ms"])
+        self.assertEqual(state["last_success_ms"], healthy["observed_ms"])
 
     def test_foreground_service_audits_id_and_sequence_on_collision(self):
         # Real MySQL conflict, captured at the CLI stream without installing a test logger.

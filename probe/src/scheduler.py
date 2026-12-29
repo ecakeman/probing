@@ -37,17 +37,17 @@ async def run(targets, emit, stop, *, concurrency=4):
     outstanding = [0] * len(targets)
     output = asyncio.Lock()
 
-    async def observe(index, planned_ms, admitted):
+    async def observe(index, planned_ms, skip_reason):
         if stop.is_set():
             return
         target = targets[index]
-        if admitted:
+        if skip_reason is None:
             try:
                 result = await http_provider.check(target)
             finally:
                 checking.remove(index)
         else:
-            result = {"status": "SKIPPED", "reason": "concurrency_limit",
+            result = {"status": "SKIPPED", "reason": skip_reason,
                       "http_status": None, "duration_ms": 0}
         # Capture completion before a slow DB writer can delay this result.
         result = {**result, "observed_ms": time.time_ns() // 1_000_000}
@@ -83,11 +83,17 @@ async def run(targets, emit, stop, *, concurrency=4):
                 # All prior observations, including SKIPPED writes, count until
                 # their emit task completes. Completion order cannot unblock a
                 # target while an older GET or output is still outstanding.
-                admitted = outstanding[index] == 0 and len(checking) < concurrency
+                if outstanding[index] > 0:
+                    skip_reason = "target_busy"
+                elif len(checking) >= concurrency:
+                    skip_reason = "concurrency_limit"
+                else:
+                    skip_reason = None
+                admitted = skip_reason is None
                 if admitted:
                     checking.add(index)
                     priority[index] = next(turns)
-                task = asyncio.create_task(observe(index, epoch_offset + planned, admitted))
+                task = asyncio.create_task(observe(index, epoch_offset + planned, skip_reason))
                 jobs[task] = index
                 outstanding[index] += 1
 

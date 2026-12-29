@@ -94,12 +94,38 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("最近有效 UNHEALTHY", output.getvalue())
         self.assertIn("最近成功时间(ms) 100", output.getvalue())
 
+    def test_skipped_reason_is_preserved_in_text_and_json_output(self):
+        history = History({})
+        previous = history.record(dict(observed_ms=1000, status="HEALTHY", stale_ms=10_000), 1000)
+        for sequence, reason in enumerate(("target_busy", "concurrency_limit"), 2):
+            sample = dict(event="observation", target_id="api", observation_id=f"skip-{sequence}",
+                          sequence=sequence, status="SKIPPED", reason=reason, http_status=None,
+                          duration_ms=0, observed_ms=2000 + sequence, stale_ms=10_000)
+            state = history.record(sample, sample["observed_ms"])
+            self.assertEqual(state, previous | {"freshness": "FRESH"})
+            event = sample | state | {"database": "OK", "unconfirmed": 0}
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                report(event, False)
+            self.assertIn(f"SKIPPED ({reason})", output.getvalue())
+            self.assertIn("最近有效 HEALTHY", output.getvalue())
+            self.assertIn("最近成功时间(ms) 1000", output.getvalue())
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                report(event, True)
+            parsed = json.loads(output.getvalue())
+            self.assertEqual((parsed["status"], parsed["reason"], parsed["http_status"],
+                              parsed["duration_ms"], parsed["last_valid_status"],
+                              parsed["last_success_ms"]),
+                             ("SKIPPED", reason, None, 0, "HEALTHY", 1000))
+
     def test_skips_and_timeouts_cannot_refresh_history(self):
         history = History({})
-        for now, status, expected in ((1, "HEALTHY", "FRESH"), (5, "UNHEALTHY", "FRESH"),
-                                      (6, "UNAVAILABLE", "FRESH"), (15, "SKIPPED", "STALE"),
-                                      (0, "UNAVAILABLE", "STALE")):
-            state = history.record(dict(observed_ms=now, status=status, stale_ms=10), now)
+        for now, status, reason, expected in ((1, "HEALTHY", "http_ok", "FRESH"),
+                                              (5, "UNHEALTHY", "http_status", "FRESH"),
+                                              (6, "UNAVAILABLE", "timeout", "FRESH"),
+                                              (15, "SKIPPED", "target_busy", "STALE"),
+                                              (16, "SKIPPED", "concurrency_limit", "STALE"),
+                                              (0, "UNAVAILABLE", "timeout", "STALE")):
+            state = history.record(dict(observed_ms=now, status=status, reason=reason, stale_ms=10), now)
             self.assertEqual(state["last_success_ms"], 1)
             self.assertEqual(state["freshness"], expected)
         self.assertEqual(state["last_valid_status"], "UNHEALTHY")
