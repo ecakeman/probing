@@ -33,7 +33,6 @@ async def run(targets, emit, stop, *, concurrency=4):
     turns = count()
     priority = [next(turns) for _ in targets]
     checking = set()
-    pending = {}
     jobs = {}
     outstanding = [0] * len(targets)
     output = asyncio.Lock()
@@ -81,17 +80,16 @@ async def run(targets, emit, stop, *, concurrency=4):
                 # Resume on the latest tick after a pause, without a catch-up burst.
                 planned = now - (now - due[index]) % interval
                 due[index] = planned + interval
-                admitted = index not in pending and len(checking) < concurrency
+                # All prior observations, including SKIPPED writes, count until
+                # their emit task completes. Completion order cannot unblock a
+                # target while an older GET or output is still outstanding.
+                admitted = outstanding[index] == 0 and len(checking) < concurrency
                 if admitted:
                     checking.add(index)
                     priority[index] = next(turns)
                 task = asyncio.create_task(observe(index, epoch_offset + planned, admitted))
                 jobs[task] = index
                 outstanding[index] += 1
-                # A SKIPPED result is still waiting on persistence too. Keep it
-                # as the target's pending work so the next cadence cannot admit
-                # a GET while any result for that target is still being written.
-                pending[index] = task
 
             # Full targets resume on completion. Their overdue timers must not spin.
             next_due = min((tick for tick, size in zip(due, outstanding)
@@ -104,8 +102,6 @@ async def run(targets, emit, stop, *, concurrency=4):
                     continue
                 index = jobs.pop(task)
                 outstanding[index] -= 1
-                if pending.get(index) is task:
-                    del pending[index]
                 task.result()
     finally:
         remaining = [stopping, *jobs]

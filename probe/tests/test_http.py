@@ -332,6 +332,92 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(rows[1][0] - rows[0][0], 1000, delta=50)
         self.assertAlmostEqual(rows[2][0] - rows[1][0], 1000, delta=50)
 
+    async def test_skipped_completion_does_not_unblock_slow_get(self):
+        stop = asyncio.Event()
+        get_started = asyncio.Event()
+        release_get = asyncio.Event()
+        first_skip = asyncio.Event()
+        second_skip = asyncio.Event()
+        statuses = []
+        calls = []
+
+        async def check(target):
+            calls.append(target["target_id"])
+            if len(calls) == 1:
+                get_started.set()
+                await release_get.wait()
+            return {"status": "HEALTHY", "reason": "http_ok",
+                    "http_status": 200, "duration_ms": 1}
+
+        async def emit(target, planned_ms, result):
+            statuses.append(result["status"])
+            if result["status"] == "SKIPPED":
+                (first_skip if len(statuses) == 1 else second_skip).set()
+            else:
+                stop.set()
+
+        with patch.object(http_provider, "check", check):
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(scheduler.run([self.target()], emit, stop))
+                await asyncio.wait_for(get_started.wait(), 1)
+                await asyncio.wait_for(first_skip.wait(), 1.5)
+                await asyncio.wait_for(second_skip.wait(), 1.5)
+                self.assertEqual(len(calls), 1)
+                release_get.set()
+                await asyncio.wait_for(task, 1)
+
+        self.assertEqual(statuses, ["SKIPPED", "SKIPPED", "HEALTHY"])
+        self.assertEqual(len(calls), 1)
+
+    async def test_old_get_completes_before_newer_skip_without_clearing_work(self):
+        stop = asyncio.Event()
+        get_started = asyncio.Event()
+        release_get = asyncio.Event()
+        get_finished = asyncio.Event()
+        first_skip_started = asyncio.Event()
+        release_first_skip = asyncio.Event()
+        healthy_written = asyncio.Event()
+        second_skip_written = asyncio.Event()
+        statuses = []
+        calls = []
+
+        async def check(target):
+            calls.append(target["target_id"])
+            get_started.set()
+            await release_get.wait()
+            get_finished.set()
+            return {"status": "HEALTHY", "reason": "http_ok",
+                    "http_status": 200, "duration_ms": 1}
+
+        async def emit(target, planned_ms, result):
+            statuses.append(result["status"])
+            if result["status"] == "SKIPPED":
+                if len(statuses) == 1:
+                    first_skip_started.set()
+                    await release_first_skip.wait()
+                else:
+                    second_skip_written.set()
+            else:
+                healthy_written.set()
+
+        with patch.object(http_provider, "check", check):
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(scheduler.run([self.target()], emit, stop))
+                await asyncio.wait_for(get_started.wait(), 1)
+                await asyncio.wait_for(first_skip_started.wait(), 1.5)
+                release_get.set()
+                await asyncio.wait_for(get_finished.wait(), 1)
+                # The GET result queues behind the blocked first SKIPPED write.
+                # One more cadence queues a newer SKIPPED result behind the GET.
+                await asyncio.sleep(1.1)
+                release_first_skip.set()
+                await asyncio.wait_for(healthy_written.wait(), 1)
+                await asyncio.wait_for(second_skip_written.wait(), 1)
+                self.assertEqual(statuses, ["SKIPPED", "HEALTHY", "SKIPPED"])
+                self.assertEqual(len(calls), 1)
+                stop.set()
+                await asyncio.wait_for(task, 1)
+
     async def test_blocked_writer_bounds_pending_work_and_resumes(self):
         stop = asyncio.Event()
         blocked = asyncio.Event()
