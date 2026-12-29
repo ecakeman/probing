@@ -139,7 +139,10 @@ class StorageTest(unittest.TestCase):
             self.store.append(attempt)
             self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations"
                                " WHERE observation_id = %s", (attempt["observation_id"],))
-            self.assertEqual(self.cursor.fetchone(), (status, reason, None, attempt["duration_ms"]))
+            self.assertEqual(self.cursor.fetchone(), {
+                "status": status, "reason": reason, "http_status": None,
+                "duration_ms": attempt["duration_ms"],
+            })
             state = self.state()
             target = state["target_status"]["Api"]
             self.assertEqual(target["last_attempt_ms"], attempt["observed_ms"])
@@ -179,9 +182,11 @@ class StorageTest(unittest.TestCase):
         self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations"
                            " WHERE probe_id = %s ORDER BY `sequence`", (self.probe,))
         self.assertEqual(self.cursor.fetchall(), [
-            ("HEALTHY", "ok", 200, 10),
-            ("SKIPPED", "target_busy", None, 0),
-            ("SKIPPED", "concurrency_limit", None, 0),
+            {"status": "HEALTHY", "reason": "ok", "http_status": 200, "duration_ms": 10},
+            {"status": "SKIPPED", "reason": "target_busy",
+             "http_status": None, "duration_ms": 0},
+            {"status": "SKIPPED", "reason": "concurrency_limit",
+             "http_status": None, "duration_ms": 0},
         ])
         state = self.state()
         target = state["target_status"]["Api"]
