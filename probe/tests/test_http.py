@@ -20,10 +20,16 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.responses = {b"/health": OK}
         self.connections = []
+        self.writers = []
+        self.closing = False
         self.server = await asyncio.start_server(self.connect, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
     def connect(self, reader, writer):
+        self.writers.append(writer)
+        if self.closing:
+            writer.close()
+            return
         self.connections.append(asyncio.create_task(self.respond(reader, writer)))
 
     async def respond(self, reader, writer):
@@ -45,9 +51,11 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
 
     async def asyncTearDown(self):
+        self.closing = True
         self.server.close()
-        # Start newly scheduled handlers before cancellation so their finally
-        # blocks always own and close the accepted transports.
+        for writer in self.writers:
+            writer.close()
+        # Let queued accept callbacks observe closing before collecting handlers.
         await asyncio.sleep(0)
         for task in self.connections:
             task.cancel()
