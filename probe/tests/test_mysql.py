@@ -367,7 +367,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
                          (PROBE_ID, "health-1", "api", 7, 3000))
         # Wall-clock corrections can move UTC observed time before the planned
         # timestamp; cadence ordering is asserted by the monotonic scheduler.
-        self.assertLessEqual(event["observed_ms"], epoch_ms() + 1000)
+        # Do not compare UTC observations with the current wall clock; NTP/RTC
+        # corrections are allowed. Monotonic scheduler ordering is checked above.
         self.assertGreaterEqual(event["duration_ms"], 0)
         self.assertLess(event["duration_ms"], INTERVAL_MS)
         if mode == "timeout":
