@@ -294,9 +294,12 @@ class MySQLAcceptanceTest(unittest.TestCase):
                         # to any particular instant within the sample is needed.
                         self.assertGreaterEqual(success_ms, event["planned_ms"])
                         self.assertLessEqual(success_ms, epoch_ms())
-                    if self.last_valid is not None:
-                        self.assertGreaterEqual(success_ms, self.last_valid[1],
-                                                "Last success time moved backwards")
+                    elif self.last_valid is not None:
+                        # UTC wall time may move backward when the system clock
+                        # is corrected. An unhealthy sample must still preserve
+                        # the last recorded success exactly.
+                        self.assertEqual(success_ms, self.last_valid[1],
+                                         "An unhealthy sample changed last success")
                     self.last_valid = (event["status"], success_ms)
                 if event["planned_ms"] >= boundary:
                     break
