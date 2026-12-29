@@ -360,6 +360,35 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(statuses, ["HEALTHY", "SKIPPED", "SKIPPED", "HEALTHY"])
         self.assertEqual(len(self.requests), 2)
 
+    async def test_sixty_four_targets_bound_tasks_during_six_second_writer_stall(self):
+        stop = asyncio.Event()
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        statuses = []
+        targets = [self.target(f"target-{index}") for index in range(64)]
+
+        async def emit(target, planned_ms, result):
+            statuses.append(result["status"])
+            if len(statuses) == 1:
+                blocked.set()
+                await release.wait()
+            if len(statuses) >= 192:
+                stop.set()
+
+        before = asyncio.all_tasks()
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(scheduler.run(targets, emit, stop))
+            await asyncio.wait_for(blocked.wait(), 1)
+            await asyncio.sleep(6.2)
+            # Four initial checks are admitted; the rest are explicit skips.
+            self.assertEqual(len(self.requests), 4)
+            # Two scheduler tasks plus at most three jobs per each of 64 targets.
+            self.assertLessEqual(len(asyncio.all_tasks() - before), 194)
+            release.set()
+            await asyncio.wait_for(task, 4)
+
+        self.assertGreaterEqual(len(statuses), 192)
+
     async def test_sink_failure_stops_scheduler_and_is_visible(self):
         calls = []
 
