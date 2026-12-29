@@ -306,6 +306,24 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, 1)
         self.assertEqual(len(self.requests), 1)
 
+    async def test_pending_target_records_missed_cadences_as_skipped(self):
+        stop = asyncio.Event()
+        rows = []
+
+        async def emit(target, planned_ms, result):
+            rows.append((planned_ms, result["status"]))
+            if len(rows) == 1:
+                await asyncio.sleep(2.2)
+            if len(rows) == 3:
+                stop.set()
+
+        await asyncio.wait_for(scheduler.run([self.target()], emit, stop), 4)
+
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual([status for _, status in rows], ["HEALTHY", "SKIPPED", "SKIPPED"])
+        self.assertAlmostEqual(rows[1][0] - rows[0][0], 1000, delta=50)
+        self.assertAlmostEqual(rows[2][0] - rows[1][0], 1000, delta=50)
+
     async def test_sink_failure_stops_scheduler_and_is_visible(self):
         calls = []
 

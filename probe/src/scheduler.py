@@ -30,6 +30,7 @@ async def run(targets, emit, stop, *, concurrency=4):
     priority = [next(turns) for _ in targets]
     checking = set()
     pending = {}
+    jobs = set()
     output = asyncio.Lock()
 
     async def observe(index, planned_ms, admitted):
@@ -76,22 +77,33 @@ async def run(targets, emit, stop, *, concurrency=4):
                 planned = now - (now - due[index]) % interval
                 due[index] = planned + interval
                 if index in pending:
+                    # This target already has an admitted observation waiting on
+                    # HTTP or persistence. Record the missed cadence explicitly.
+                    jobs.add(asyncio.create_task(observe(index, epoch_offset + planned, False)))
                     continue
                 admitted = len(checking) < concurrency
                 if admitted:
                     checking.add(index)
                     priority[index] = next(turns)
-                pending[index] = asyncio.create_task(observe(index, epoch_offset + planned, admitted))
+                task = asyncio.create_task(observe(index, epoch_offset + planned, admitted))
+                jobs.add(task)
+                if admitted:
+                    pending[index] = task
 
             delay = max(0, min(due) - _now_ms()) / 1000
-            await asyncio.wait([stopping, *pending.values()], timeout=delay,
+            done, _ = await asyncio.wait([stopping, *jobs], timeout=delay,
                                return_when=asyncio.FIRST_COMPLETED)
-            for index, task in list(pending.items()):
-                if task.done():
-                    del pending[index]
-                    task.result()
+            for task in done:
+                if task is stopping:
+                    continue
+                jobs.remove(task)
+                for index, current in list(pending.items()):
+                    if current is task:
+                        del pending[index]
+                        break
+                task.result()
     finally:
-        jobs = [stopping, *pending.values()]
-        for task in jobs:
+        remaining = [stopping, *jobs]
+        for task in remaining:
             task.cancel()
-        await asyncio.gather(*jobs, return_exceptions=True)
+        await asyncio.gather(*remaining, return_exceptions=True)
