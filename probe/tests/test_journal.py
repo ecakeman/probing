@@ -104,7 +104,7 @@ options, item = json.load(sys.stdin)
         q = self.open()
         item = sample(1)
         q.put(item, 0)
-        with patch("journal.os.fsync", side_effect=OSError("inject")):
+        with patch("journal.os.open", side_effect=OSError("inject")):
             with self.assertRaisesRegex(journal.JournalError, "blocked_marker_write"):
                 q.block(item)
         with self.assertRaisesRegex(journal.JournalError, "blocked_marker_invalid|blocked_evidence_incomplete"):
