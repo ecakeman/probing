@@ -78,17 +78,26 @@ def replay_one(journal, store, now_ms, pool=None):
 
     sample = local(journal.claim, now_ms)
     if sample is not None:
+        retain_head = False
         try:
             try:
                 store.append(sample)
             except storage.Conflict:
                 # A conflict is terminal evidence. Persist the exact head before
                 # releasing it so TTL, restart, or a new revision cannot bypass it.
-                local(journal.block, sample, "observation_conflict")
+                retain_head = True
+                try:
+                    local(journal.block, sample, "observation_conflict")
+                except BaseException:
+                    logging.getLogger("storage.audit").warning(
+                        "observation_conflict journal_block_failed observation_id=%s sequence=%s",
+                        sample["observation_id"], sample["sequence"])
+                    raise
                 raise
             local(journal.ack, sample)
         finally:
-            local(journal.release)
+            if not retain_head:
+                local(journal.release)
     return sample
 
 
@@ -302,6 +311,9 @@ def serve(args):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 journal = pool.submit(Journal, probe_id=probe, **options).result()
                 try:
+                    blocked = pool.submit(journal.blocked_info).result()
+                    if blocked is not None:
+                        raise JournalError("blocked_" + blocked["reason"])
                     if args.init_db:
                         store.initialize()
                     sequence = store.activate(probe, config["revision"], digest, config)

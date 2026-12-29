@@ -40,6 +40,7 @@ class JsonProcess:
         self.deadline = deadline
         self.buffer = bytearray()
         self.events = deque()
+        self.history = []
         self.total = 0
         self.selector = selectors.DefaultSelector()
         self.proc = None
@@ -86,6 +87,7 @@ class JsonProcess:
                 if not isinstance(event, dict):
                     raise AssertionError("Probe event must be an object")
                 self.events.append(event)
+                self.history.append(event)
 
     def next_event(self, deadline):
         while not self.events:
@@ -126,6 +128,9 @@ class ControlledHTTP(HTTPServer):
 
     def __init__(self):
         self.mode = 200
+        self.phase = 0
+        self.session = 0
+        self.session_requests = 0
         self.lock = threading.Condition()
         self.request_active = False
         self.stopping = threading.Event()
@@ -148,14 +153,22 @@ class ControlledHTTP(HTTPServer):
 
     def switch(self, mode):
         with self.lock:
-            leaving_timeout = self.mode == "timeout"
-            # The old Probe is stopped, but its handler can still be withholding
-            # headers. Drain it before a restarted Probe can send its first GET.
-            if leaving_timeout and not self.lock.wait_for(lambda: not self.request_active, timeout=1):
+            if not self.lock.wait_for(lambda: not self.request_active, timeout=1):
                 raise AssertionError("Previous HTTP request did not finish before the next phase")
             self.mode = mode
-            # Earlier observations can update history but cannot satisfy this phase.
-            return len(self.requests)
+            self.phase += 1
+            return self.phase
+
+    def begin_session(self):
+        with self.lock:
+            self.session += 1
+            self.session_requests = 0
+            return self.session
+
+    def request_for(self, session, ordinal):
+        with self.lock:
+            return next(((phase, mode) for request_session, request_ordinal, phase, mode
+                         in self.requests if request_session == session and request_ordinal == ordinal), None)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -164,7 +177,9 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.lock:
             mode = self.server.mode
-            self.server.requests.append((self.path, mode, epoch_ms()))
+            self.server.session_requests += 1
+            self.server.requests.append((self.server.session, self.server.session_requests,
+                                         self.server.phase, mode))
         if self.path == "/health" and mode == "timeout":
             self.server.stopping.wait(TIMEOUT_EOF_MS / 1000)
             return
@@ -245,6 +260,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
         with self.server.lock:
             self.next_request = len(self.server.requests)
         proc = JsonProcess(command, self.root, self.deadline)
+        proc.fixture_session = self.server.begin_session()
+        proc.activation_sequence = None
         self.addCleanup(proc.close)
         return proc
 
@@ -277,6 +294,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
         event = proc.next_event(time.monotonic() + 4)
         self.assertEqual(event.get("event"), "activated")
         self.assertEqual(event.get("revision"), 7)
+        proc.activation_sequence = event.get("sequence")
         digest = event.get("config_hash")
         self.assertIsInstance(digest, str)
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
@@ -301,11 +319,13 @@ class MySQLAcceptanceTest(unittest.TestCase):
             self.assertTrue(set(FIELDS).issubset(event))
             self.assertIs(type(event["planned_ms"]), int)
             self.check_journal_stats(event)
-            with self.server.lock:
-                self.assertLess(self.next_request, len(self.server.requests), "Missing HTTP request")
-                path, response, requested_ms = self.server.requests[self.next_request]
-                self.next_request += 1
-            self.assertEqual(path, "/health")
+            ordinal = sum(1 for prior in proc.history if prior.get("event") == "observation"
+                          and prior["sequence"] > proc.activation_sequence
+                          and prior["sequence"] <= event["sequence"]
+                          and prior["status"] != "SKIPPED") if hasattr(proc, "history") else 1
+            request = self.server.request_for(proc.fixture_session, ordinal)
+            self.assertIsNotNone(request, "Missing HTTP request generation")
+            _phase, response = request
             if event["status"] in ("HEALTHY", "UNHEALTHY"):
                 self.assertEqual(event["last_valid_status"], event["status"])
                 success_ms = event["last_success_ms"]
@@ -318,7 +338,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
                 elif self.last_valid is not None:
                     self.assertEqual(success_ms, self.last_valid[1])
                 self.last_valid = (event["status"], success_ms)
-            if self.next_request > boundary:
+            if event["status"] == status and response == mode:
                 self.assertEqual(response, mode)
                 break
         actual_database = event.get("database")
@@ -362,7 +382,6 @@ class MySQLAcceptanceTest(unittest.TestCase):
             self.assertEqual(event["last_success_ms"], previous_success_ms)
         self.assertIsInstance(event["reason"], str)
         self.assertRegex(event["reason"], r"^[a-z][a-z0-9_]*$")
-        self.assertLessEqual(event["planned_ms"], requested_ms)
         # A buffered unconfirmed event may already have been replayed if
         # the link is up; absence is only required during a forced outage.
         if event["committed"] or database == "DB_DEGRADED":

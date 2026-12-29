@@ -190,8 +190,8 @@ class ReplayTest(unittest.TestCase):
             self.assert_queue(queue, 2, conflict, 2)
         self.assert_rows(committed)
 
-    def test_conflict_then_head_ttl_records_gap_and_allows_newer_tail(self):
-        """A terminal conflict is audited; later TTL eviction must be explicit."""
+    def test_conflict_blocks_head_across_ttl_and_restart(self):
+        """A terminal conflict remains the durable head beyond TTL/restart."""
         head = self.sample(1)
         conflicting = head | {"status": "UNHEALTHY", "reason": "http_status",
                               "http_status": 503}

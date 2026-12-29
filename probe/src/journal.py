@@ -233,6 +233,13 @@ class Journal:
             self._inflight = sample["sequence"]
         return sample
 
+    def blocked_info(self):
+        """Read a persisted conflict without expiring or mutating the queue."""
+        with _errors():
+            row = self._db.execute("SELECT seq, id, reason FROM blocked ORDER BY seq LIMIT 1").fetchone()
+            return ({"sequence": row[0], "observation_id": row[1], "reason": row[2]}
+                    if row is not None else None)
+
     def block(self, sample, reason="observation_conflict"):
         """Persist a terminal conflict so TTL/restart cannot bypass its head."""
         row = _pack(sample, self._probe)
