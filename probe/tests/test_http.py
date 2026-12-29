@@ -20,10 +20,16 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.responses = {b"/health": OK}
         self.connections = []
+        self.writers = []
+        self.closing = False
         self.server = await asyncio.start_server(self.connect, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
 
     def connect(self, reader, writer):
+        self.writers.append(writer)
+        if self.closing:
+            writer.close()
+            return
         self.connections.append(asyncio.create_task(self.respond(reader, writer)))
 
     async def respond(self, reader, writer):
@@ -45,9 +51,11 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
 
     async def asyncTearDown(self):
+        self.closing = True
         self.server.close()
-        # Start newly scheduled handlers before cancellation so their finally
-        # blocks always own and close the accepted transports.
+        for writer in self.writers:
+            writer.close()
+        # Let queued accept callbacks observe closing before collecting handlers.
         await asyncio.sleep(0)
         for task in self.connections:
             task.cancel()
@@ -305,6 +313,223 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             stop.set()
             await asyncio.wait_for(task, 1)
         self.assertEqual(len(self.requests), 1)
+
+    async def test_pending_target_records_missed_cadences_as_skipped(self):
+        stop = asyncio.Event()
+        rows = []
+
+        async def emit(target, planned_ms, result):
+            rows.append((planned_ms, result["status"], result["reason"]))
+            if len(rows) == 1:
+                await asyncio.sleep(2.2)
+            if len(rows) == 3:
+                stop.set()
+
+        await asyncio.wait_for(scheduler.run([self.target()], emit, stop), 4)
+
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual([(status, reason) for _, status, reason in rows],
+                         [("HEALTHY", "http_ok"), ("SKIPPED", "target_busy"),
+                          ("SKIPPED", "target_busy")])
+
+    async def test_target_busy_reason_precedes_full_global_concurrency(self):
+        stop = asyncio.Event()
+        get_started = asyncio.Event()
+        get_cancelled = asyncio.Event()
+        idle_skipped = asyncio.Event()
+        busy_skipped = asyncio.Event()
+        rows = []
+
+        async def check(target):
+            self.assertEqual(target["target_id"], "slow")
+            get_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                get_cancelled.set()
+                raise
+            self.fail("held GET unexpectedly completed")
+
+        async def emit(target, planned_ms, result):
+            rows.append((target["target_id"], result["status"], result["reason"],
+                         result["http_status"], result["duration_ms"]))
+            if target["target_id"] == "idle" and result["reason"] == "concurrency_limit":
+                idle_skipped.set()
+            if target["target_id"] == "slow" and result["reason"] == "target_busy":
+                busy_skipped.set()
+                if idle_skipped.is_set():
+                    stop.set()
+
+        with patch.object(http_provider, "check", check):
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(scheduler.run([self.target("slow"),
+                                                        self.target("idle")],
+                                                       emit, stop, concurrency=1))
+                await asyncio.wait_for(get_started.wait(), 1)
+                await asyncio.wait_for(idle_skipped.wait(), 1)
+                await asyncio.wait_for(busy_skipped.wait(), 1.5)
+                stop.set()
+                await asyncio.wait_for(task, 1)
+                await asyncio.wait_for(get_cancelled.wait(), 1)
+
+        self.assertIn(("idle", "SKIPPED", "concurrency_limit", None, 0), rows)
+        self.assertIn(("slow", "SKIPPED", "target_busy", None, 0), rows)
+
+    async def test_skipped_completion_does_not_unblock_slow_get(self):
+        stop = asyncio.Event()
+        get_started = asyncio.Event()
+        release_get = asyncio.Event()
+        first_skip = asyncio.Event()
+        second_skip = asyncio.Event()
+        results = []
+        calls = []
+
+        async def check(target):
+            calls.append(target["target_id"])
+            if len(calls) == 1:
+                get_started.set()
+                await release_get.wait()
+            return {"status": "HEALTHY", "reason": "http_ok",
+                    "http_status": 200, "duration_ms": 1}
+
+        async def emit(target, planned_ms, result):
+            results.append((result["status"], result["reason"], result["http_status"],
+                            result["duration_ms"]))
+            if result["status"] == "SKIPPED":
+                (first_skip if len(results) == 1 else second_skip).set()
+            else:
+                stop.set()
+
+        with patch.object(http_provider, "check", check):
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(scheduler.run([self.target()], emit, stop))
+                await asyncio.wait_for(get_started.wait(), 1)
+                await asyncio.wait_for(first_skip.wait(), 1.5)
+                await asyncio.wait_for(second_skip.wait(), 1.5)
+                self.assertEqual(len(calls), 1)
+                release_get.set()
+                await asyncio.wait_for(task, 1)
+
+        self.assertEqual(results, [("SKIPPED", "target_busy", None, 0),
+                                   ("SKIPPED", "target_busy", None, 0),
+                                   ("HEALTHY", "http_ok", 200, 1)])
+        self.assertEqual(len(calls), 1)
+
+    async def test_old_get_completes_before_newer_skip_without_clearing_work(self):
+        stop = asyncio.Event()
+        get_started = asyncio.Event()
+        release_get = asyncio.Event()
+        get_finished = asyncio.Event()
+        first_skip_started = asyncio.Event()
+        release_first_skip = asyncio.Event()
+        healthy_written = asyncio.Event()
+        second_skip_written = asyncio.Event()
+        results = []
+        calls = []
+
+        async def check(target):
+            calls.append(target["target_id"])
+            get_started.set()
+            await release_get.wait()
+            get_finished.set()
+            return {"status": "HEALTHY", "reason": "http_ok",
+                    "http_status": 200, "duration_ms": 1}
+
+        async def emit(target, planned_ms, result):
+            results.append((result["status"], result["reason"], result["http_status"],
+                            result["duration_ms"]))
+            if result["status"] == "SKIPPED":
+                if len(results) == 1:
+                    first_skip_started.set()
+                    await release_first_skip.wait()
+                else:
+                    second_skip_written.set()
+            else:
+                healthy_written.set()
+
+        with patch.object(http_provider, "check", check):
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(scheduler.run([self.target()], emit, stop))
+                await asyncio.wait_for(get_started.wait(), 1)
+                await asyncio.wait_for(first_skip_started.wait(), 1.5)
+                release_get.set()
+                await asyncio.wait_for(get_finished.wait(), 1)
+                # The GET result queues behind the blocked first SKIPPED write.
+                # One more cadence queues a newer SKIPPED result behind the GET.
+                await asyncio.sleep(1.1)
+                release_first_skip.set()
+                await asyncio.wait_for(healthy_written.wait(), 1)
+                await asyncio.wait_for(second_skip_written.wait(), 1)
+                self.assertEqual(results, [("SKIPPED", "target_busy", None, 0),
+                                           ("HEALTHY", "http_ok", 200, 1),
+                                           ("SKIPPED", "target_busy", None, 0)])
+                self.assertEqual(len(calls), 1)
+                stop.set()
+                await asyncio.wait_for(task, 1)
+
+    async def test_blocked_writer_bounds_pending_work_and_resumes(self):
+        stop = asyncio.Event()
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        rows = []
+
+        async def emit(target, planned_ms, result):
+            rows.append((result["status"], result["reason"]))
+            if len(rows) == 1:
+                blocked.set()
+                await release.wait()
+            elif result["status"] == "HEALTHY":
+                stop.set()
+
+        before = asyncio.all_tasks()
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(scheduler.run([self.target()], emit, stop))
+            await asyncio.wait_for(blocked.wait(), 1)
+            await asyncio.sleep(4.2)
+            self.assertEqual(len(self.requests), 1)
+            # Scheduler, stop waiter and at most three outstanding observations.
+            self.assertLessEqual(len(asyncio.all_tasks() - before), 5)
+            release.set()
+            await asyncio.wait_for(task, 3)
+
+        self.assertEqual(rows, [("HEALTHY", "http_ok"), ("SKIPPED", "target_busy"),
+                                ("SKIPPED", "target_busy"), ("HEALTHY", "http_ok")])
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_sixty_four_targets_bound_tasks_during_six_second_writer_stall(self):
+        stop = asyncio.Event()
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        statuses = []
+        targets = [self.target(f"target-{index}") for index in range(64)]
+
+        async def emit(target, planned_ms, result):
+            statuses.append(result["status"])
+            if len(statuses) == 1:
+                blocked.set()
+                await release.wait()
+            if len(statuses) >= 192:
+                stop.set()
+
+        before = asyncio.all_tasks()
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(scheduler.run(targets, emit, stop))
+            await asyncio.wait_for(blocked.wait(), 1)
+            await asyncio.sleep(6.2)
+            # Four initial checks are admitted; the rest are explicit skips.
+            self.assertEqual(len(self.requests), 4)
+            # Two scheduler tasks plus at most three jobs per each of 64 targets.
+            task_count = len(asyncio.all_tasks() - before)
+            self.assertLessEqual(task_count, 194)
+            # Once all three per-target slots are occupied, overdue cadences
+            # pause instead of producing more SKIPPED tasks while the sink is held.
+            await asyncio.sleep(1.1)
+            self.assertEqual(len(asyncio.all_tasks() - before), task_count)
+            self.assertEqual(len(self.requests), 4)
+            release.set()
+            await asyncio.wait_for(task, 4)
+
+        self.assertGreaterEqual(len(statuses), 192)
 
     async def test_sink_failure_stops_scheduler_and_is_visible(self):
         calls = []

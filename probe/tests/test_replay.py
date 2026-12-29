@@ -189,3 +189,34 @@ class ReplayTest(unittest.TestCase):
         with closing(journal.Journal(**self.local)) as queue:
             self.assert_queue(queue, 2, conflict, 2)
         self.assert_rows(committed)
+
+    def test_conflict_then_head_ttl_records_gap_and_allows_newer_tail(self):
+        """A terminal conflict is audited; later TTL eviction must be explicit."""
+        head = self.sample(1)
+        conflicting = head | {"status": "UNHEALTHY", "reason": "http_status",
+                              "http_status": 503}
+        tail = self.sample(2, observed_ms=NOW + 95_000, planned_ms=NOW + 94_000)
+        self.store.append(head)
+        with closing(journal.Journal(**self.local)) as queue:
+            # The conflicting envelope is newer than the committed row but keeps
+            # the same identity/sequence, so replay must stop at the head.
+            self.assertTrue(queue.put(conflicting, NOW))
+            self.assertTrue(queue.put(tail, NOW + 90_000))
+            with self.assertLogs("storage.audit", level="WARNING") as audit:
+                with self.assertRaises(storage.Conflict) as error:
+                    runtime.replay_one(queue, self.store, NOW + 50_000)
+            self.assertEqual(error.exception.code, "observation_conflict")
+            self.assertIn(conflicting["observation_id"], audit.output[0])
+            self.assertEqual(queue.peek(NOW + 50_000), conflicting)
+            # The head has now crossed TTL while the tail is still within TTL.
+            stats = queue.stats(NOW + 101_000)
+            self.assertEqual(stats["expired_count"], 1)
+            self.assertEqual(stats["gap_count"], 1)
+
+        # Reopening proves the expired conflicting envelope is gone, while the
+        # newer tail remains the durable head and can be confirmed normally.
+        with closing(journal.Journal(**self.local)) as queue:
+            self.assertEqual(queue.peek(NOW + 101_000), tail)
+            self.assertEqual(runtime.replay_one(queue, self.store, NOW + 101_000), tail)
+            self.assertEqual(queue.stats(NOW + 101_000)["pending"], 0)
+        self.assert_rows(head, tail)
