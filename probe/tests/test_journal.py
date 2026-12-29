@@ -77,6 +77,7 @@ options, item = json.load(sys.stdin)
         original = sample(1)
         self.assertTrue(q.put(original, 0))
         for other in (sample(1), original | {"sequence": 2}, sample(2, probe_id="other"),
+                      sample(2, observation_id=str(uuid4()) + "-"),
                       sample(2, response_body="private"), sample(2, duration_ms=True),
                       sample(2, status="STALE"), sample(2**63)):
             with self.assertRaises(journal.JournalError):

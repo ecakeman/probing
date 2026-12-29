@@ -107,10 +107,11 @@ def _pack(sample, probe_id):
             or sample["http_status"] is not None and not _integer(sample["http_status"], 100, 599)):
         raise JournalError("invalid_sample")
     try:
-        if UUID(sample["observation_id"]).version != 4:
-            raise JournalError("invalid_sample")
+        observation = UUID(sample["observation_id"])
     except ValueError:
         raise JournalError("invalid_sample") from None
+    if observation.version != 4 or str(observation) != sample["observation_id"]:
+        raise JournalError("invalid_sample")
     body = sample.copy()
     del body["probe_id"]
     sequence = body.pop("sequence")
