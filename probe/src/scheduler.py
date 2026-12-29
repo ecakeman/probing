@@ -88,8 +88,10 @@ async def run(targets, emit, stop, *, concurrency=4):
                 task = asyncio.create_task(observe(index, epoch_offset + planned, admitted))
                 jobs[task] = index
                 outstanding[index] += 1
-                if admitted:
-                    pending[index] = task
+                # A SKIPPED result is still waiting on persistence too. Keep it
+                # as the target's pending work so the next cadence cannot admit
+                # a GET while any result for that target is still being written.
+                pending[index] = task
 
             # Full targets resume on completion. Their overdue timers must not spin.
             next_due = min((tick for tick, size in zip(due, outstanding)
