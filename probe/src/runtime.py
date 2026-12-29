@@ -93,7 +93,7 @@ def replay_one(journal, store, now_ms, pool=None):
                         "observation_conflict journal_block_failed observation_id=%s sequence=%s",
                         sample["observation_id"], sample["sequence"])
                     raise
-                error = storage.Conflict("blocked_observation_conflict")
+                error = storage.Conflict("observation_conflict")
                 error.replay_blocked = True
                 raise error from None
             local(journal.ack, sample)
