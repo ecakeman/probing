@@ -328,8 +328,10 @@ def serve(args):
                 finally:
                     pool.submit(journal.close).result()
         except JournalError as exc:
-            output({"event": "recovery", "status": "JOURNAL_ERROR", "reason": exc.code,
-                    "possible_gap": True})
+            blocked = exc.code.startswith("blocked_")
+            output({"event": "recovery",
+                    "status": "FAILED" if blocked else "JOURNAL_ERROR",
+                    "reason": exc.code, "possible_gap": False if blocked else True})
             return 1
         except storage.Conflict as exc:
             if getattr(exc, "replay_blocked", False):

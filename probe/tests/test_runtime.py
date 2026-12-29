@@ -119,7 +119,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(serve(self.args), 1)
         event = json.loads(output.getvalue())
         self.assertEqual((event["status"], event["reason"], event["possible_gap"]),
-                         ("JOURNAL_ERROR", "blocked_observation_conflict", True))
+                         ("FAILED", "blocked_observation_conflict", False))
         store_class.return_value.initialize.assert_not_called()
         store_class.return_value.activate.assert_not_called()
         watch.assert_not_called()
