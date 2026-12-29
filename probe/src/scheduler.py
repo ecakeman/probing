@@ -8,12 +8,16 @@ import http_provider
 from capabilities import MAX_TARGETS
 
 
+# Allow an observation and two skipped ticks through a short write stall.
+_MAX_JOBS_PER_TARGET = 3
+
+
 def _now_ms():
     return time.monotonic_ns() // 1_000_000
 
 
 async def run(targets, emit, stop, *, concurrency=4):
-    """Run on a fixed cadence, with at most one outstanding job per target."""
+    """Bound outstanding results and admit at most one GET per target at a time."""
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("concurrency must be a positive integer")
     if len(targets) > MAX_TARGETS or len({t["target_id"] for t in targets}) != len(targets):
@@ -30,7 +34,8 @@ async def run(targets, emit, stop, *, concurrency=4):
     priority = [next(turns) for _ in targets]
     checking = set()
     pending = {}
-    jobs = set()
+    jobs = {}
+    outstanding = [0] * len(targets)
     output = asyncio.Lock()
 
     async def observe(index, planned_ms, admitted):
@@ -70,37 +75,35 @@ async def run(targets, emit, stop, *, concurrency=4):
             # Only admitted targets move to the back. A full round of skips must
             # not restore the same winners when several targets share a period.
             for index in sorted(range(len(targets)), key=priority.__getitem__):
-                if due[index] > now:
+                if due[index] > now or outstanding[index] >= _MAX_JOBS_PER_TARGET:
                     continue
                 interval = intervals[index]
                 # Resume on the latest tick after a pause, without a catch-up burst.
                 planned = now - (now - due[index]) % interval
                 due[index] = planned + interval
-                if index in pending:
-                    # This target already has an admitted observation waiting on
-                    # HTTP or persistence. Record the missed cadence explicitly.
-                    jobs.add(asyncio.create_task(observe(index, epoch_offset + planned, False)))
-                    continue
-                admitted = len(checking) < concurrency
+                admitted = index not in pending and len(checking) < concurrency
                 if admitted:
                     checking.add(index)
                     priority[index] = next(turns)
                 task = asyncio.create_task(observe(index, epoch_offset + planned, admitted))
-                jobs.add(task)
+                jobs[task] = index
+                outstanding[index] += 1
                 if admitted:
                     pending[index] = task
 
-            delay = max(0, min(due) - _now_ms()) / 1000
+            # Full targets resume on completion. Their overdue timers must not spin.
+            next_due = min((tick for tick, size in zip(due, outstanding)
+                            if size < _MAX_JOBS_PER_TARGET), default=None)
+            delay = None if next_due is None else max(0, next_due - _now_ms()) / 1000
             done, _ = await asyncio.wait([stopping, *jobs], timeout=delay,
-                               return_when=asyncio.FIRST_COMPLETED)
+                                         return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 if task is stopping:
                     continue
-                jobs.remove(task)
-                for index, current in list(pending.items()):
-                    if current is task:
-                        del pending[index]
-                        break
+                index = jobs.pop(task)
+                outstanding[index] -= 1
+                if pending.get(index) is task:
+                    del pending[index]
                 task.result()
     finally:
         remaining = [stopping, *jobs]

@@ -332,6 +332,34 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(rows[1][0] - rows[0][0], 1000, delta=50)
         self.assertAlmostEqual(rows[2][0] - rows[1][0], 1000, delta=50)
 
+    async def test_blocked_writer_bounds_pending_work_and_resumes(self):
+        stop = asyncio.Event()
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+        statuses = []
+
+        async def emit(target, planned_ms, result):
+            statuses.append(result["status"])
+            if len(statuses) == 1:
+                blocked.set()
+                await release.wait()
+            elif result["status"] == "HEALTHY":
+                stop.set()
+
+        before = asyncio.all_tasks()
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(scheduler.run([self.target()], emit, stop))
+            await asyncio.wait_for(blocked.wait(), 1)
+            await asyncio.sleep(4.2)
+            self.assertEqual(len(self.requests), 1)
+            # Scheduler, stop waiter and at most three outstanding observations.
+            self.assertLessEqual(len(asyncio.all_tasks() - before), 5)
+            release.set()
+            await asyncio.wait_for(task, 3)
+
+        self.assertEqual(statuses, ["HEALTHY", "SKIPPED", "SKIPPED", "HEALTHY"])
+        self.assertEqual(len(self.requests), 2)
+
     async def test_sink_failure_stops_scheduler_and_is_visible(self):
         calls = []
 
