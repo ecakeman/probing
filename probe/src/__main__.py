@@ -68,11 +68,18 @@ def display(report):
 
 
 def main():
+    args = None
     try:
         args = arguments()
         report = run(args)
     except Rejected as error:
-        if "--json" in sys.argv[1:]:
+        # Parsing may fail before there is a namespace. A positional filename
+        # after the option terminator cannot request a different output mode.
+        options = sys.argv[1:]
+        if "--" in options:
+            options = options[:options.index("--")]
+        as_json = args.json if args is not None else "--json" in options
+        if as_json:
             print(json.dumps({"status": "rejected", "code": error.code, "field": error.field,
                               "message": str(error)}, ensure_ascii=False))
         else:

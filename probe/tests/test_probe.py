@@ -69,6 +69,23 @@ class ProbeTest(unittest.TestCase):
         self.assertIn("api/health-1", output)
         self.assertEqual(errors, "")
 
+    def test_json_after_end_of_options_is_a_filename(self):
+        filename = self.root / "--json"
+        filename.write_bytes(self.config.read_bytes())
+        args = ("validate", "--policy", self.policy, "--", filename.name)
+        output, errors = self.cli(*args, as_json=False)
+        self.assertIn("未激活", output)
+        self.assertEqual(errors, "")
+        filename.write_text(SECRET, encoding="utf-8")
+        for invocation in (args, ("validate", "--", filename.name)):
+            with self.subTest(args=invocation):
+                output, errors = self.cli(*invocation, as_json=False, exit_code=2)
+                self.assertEqual(output, "")
+                self.assertTrue(errors)
+                output, errors = self.cli("validate", "--json", *invocation[1:], as_json=False, exit_code=2)
+                self.assertEqual(json.loads(output)["status"], "rejected")
+                self.assertEqual(errors, "")
+
     def test_no_network_or_database_calls(self):
         # Exercise all operations in-process under guards, including dependency declarations.
         self.policy_doc["configured_dependencies"] = ["mysql", "smtp"]
