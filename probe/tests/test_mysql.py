@@ -36,6 +36,7 @@ class JsonProcess:
         self.deadline = deadline
         self.buffer = bytearray()
         self.events = deque()
+        self.history = []
         self.total = 0
         self.selector = selectors.DefaultSelector()
         self.proc = None
@@ -82,6 +83,7 @@ class JsonProcess:
                 if not isinstance(event, dict):
                     raise AssertionError("Probe event must be an object")
                 self.events.append(event)
+                self.history.append(event)
 
     def next_event(self, deadline):
         while not self.events:
@@ -123,6 +125,8 @@ class ControlledHTTP(HTTPServer):
     def __init__(self):
         self.mode = 200
         self.phase = 0
+        self.session = 0
+        self.session_requests = 0
         self.lock = threading.Condition()
         self.request_active = False
         self.stopping = threading.Event()
@@ -145,20 +149,25 @@ class ControlledHTTP(HTTPServer):
 
     def switch(self, mode):
         with self.lock:
-            leaving_timeout = self.mode == "timeout"
-            # The old Probe is stopped, but its handler can still be withholding
-            # headers. Drain it before a restarted Probe can send its first GET.
-            if leaving_timeout and not self.lock.wait_for(lambda: not self.request_active, timeout=1):
+            # Finish any request admitted under the previous mode before the
+            # phase changes. A restarted Probe must not inherit its response.
+            if not self.lock.wait_for(lambda: not self.request_active, timeout=1):
                 raise AssertionError("Previous HTTP request did not finish before the next phase")
             self.mode = mode
             self.phase += 1
             # A fixture generation marker is independent of UTC clock corrections.
             return self.phase
 
-    def observed_in_phase(self, phase, mode):
+    def begin_session(self):
         with self.lock:
-            return any(path == "/health" and actual == mode and generation == phase
-                       for path, actual, generation in self.requests)
+            self.session += 1
+            self.session_requests = 0
+            return self.session
+
+    def request_for(self, session, ordinal):
+        with self.lock:
+            return next(((phase, mode) for request_session, request_ordinal, phase, mode
+                         in self.requests if request_session == session and request_ordinal == ordinal), None)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -168,7 +177,9 @@ class HealthHandler(BaseHTTPRequestHandler):
         with self.server.lock:
             mode = self.server.mode
             generation = self.server.phase
-            self.server.requests.append((self.path, mode, generation))
+            self.server.session_requests += 1
+            ordinal = self.server.session_requests
+            self.server.requests.append((self.server.session, ordinal, generation, mode))
         if self.path == "/health" and mode == "timeout":
             self.server.stopping.wait(TIMEOUT_EOF_MS / 1000)
             return
@@ -243,7 +254,10 @@ class MySQLAcceptanceTest(unittest.TestCase):
                    "--json"]
         if initialize:
             command.append("--init-db")
+        fixture_session = self.server.begin_session()
         proc = JsonProcess(command, self.root, self.deadline)
+        proc.fixture_session = fixture_session
+        proc.activation_sequence = None
         self.addCleanup(proc.close)
         return proc
 
@@ -276,12 +290,14 @@ class MySQLAcceptanceTest(unittest.TestCase):
         event = proc.next_event(time.monotonic() + 4)
         self.assertEqual(event.get("event"), "activated")
         self.assertEqual(event.get("revision"), 7)
+        self.assertIs(type(event.get("sequence")), int)
+        proc.activation_sequence = event["sequence"]
         digest = event.get("config_hash")
         self.assertIsInstance(digest, str)
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
         return digest
 
-    def observation(self, proc, boundary, mode, status, database="OK"):
+    def observation(self, proc, phase, mode, status, database="OK"):
         deadline = time.monotonic() + 4
         while True:
             event = proc.next_event(deadline)
@@ -304,8 +320,13 @@ class MySQLAcceptanceTest(unittest.TestCase):
                         self.assertEqual(success_ms, self.last_valid[1],
                                          "An unhealthy sample changed last success")
                     self.last_valid = (event["status"], success_ms)
-                if (event["status"] == status
-                        and self.server.observed_in_phase(boundary, mode)):
+                ordinal = sum(1 for prior in proc.history
+                              if prior.get("event") == "observation"
+                              and prior["sequence"] > proc.activation_sequence
+                              and prior["sequence"] <= event["sequence"]
+                              and prior["status"] != "SKIPPED")
+                request = self.server.request_for(proc.fixture_session, ordinal)
+                if event["status"] == status and request == (phase, mode):
                     break
         self.assertEqual(event.get("database"), database)
         self.assertEqual(event["status"], status)
@@ -339,8 +360,13 @@ class MySQLAcceptanceTest(unittest.TestCase):
             self.assertEqual(event["last_success_ms"], previous_success_ms)
         self.assertIsInstance(event["reason"], str)
         self.assertRegex(event["reason"], r"^[a-z][a-z0-9_]*$")
-        self.assertTrue(self.server.observed_in_phase(boundary, mode),
-                        "No matching request reached the current fixture phase")
+        ordinal = sum(1 for prior in proc.history
+                      if prior.get("event") == "observation"
+                      and prior["sequence"] > proc.activation_sequence
+                      and prior["sequence"] <= event["sequence"]
+                      and prior["status"] != "SKIPPED")
+        self.assertEqual(self.server.request_for(proc.fixture_session, ordinal), (phase, mode),
+                         "The observation did not match this phase's HTTP request")
         self.check_durable(event)
         return event
 
