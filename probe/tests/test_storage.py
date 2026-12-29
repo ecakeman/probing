@@ -163,6 +163,8 @@ class StorageTest(unittest.TestCase):
         previous = self.store.history(self.probe, 1)
         output = []
         reasons = ("target_busy", "concurrency_limit")
+        queue_holder = [None]
+        pool_holder = [None]
 
         async def replay_scheduler(targets, emit, stop):
             for reason in reasons:
@@ -171,13 +173,24 @@ class StorageTest(unittest.TestCase):
                     "status": "SKIPPED", "reason": reason, "http_status": None,
                     "duration_ms": 0, "observed_ms": observed,
                 })
-            await asyncio.sleep(0.2)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    self.cursor.execute("SELECT observation_id FROM observations WHERE probe_id=%s AND `sequence`=%s",
+                                        (self.probe, 1 + len(output)))
+                    pending = await asyncio.wrap_future(pool_holder[0].submit(queue_holder[0].stats, observed))
+                    if self.cursor.fetchone() and pending["pending"] == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("SKIPPED sample was not independently committed and ACKed before scheduler return")
 
         from journal import Journal
         with tempfile.TemporaryDirectory() as root:
             with ThreadPoolExecutor(max_workers=1) as pool:
+                pool_holder[0] = pool
                 queue = pool.submit(Journal, path=root + "/journal.db", max_bytes=65536,
                                     ttl_ms=60000, probe_id=self.probe).result()
+                queue_holder[0] = queue
                 with patch("scheduler.run", replay_scheduler):
                     asyncio.run(runtime.watch(config, 1, previous, self.store, output.append, queue, pool))
                 pool.submit(queue.close).result()

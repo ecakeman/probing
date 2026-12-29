@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from uuid import uuid4
 
@@ -98,6 +99,16 @@ options, item = json.load(sys.stdin)
         with self.assertRaisesRegex(journal.JournalError, "blocked_observation_conflict"):
             reopened.claim(10_000)
         self.assertEqual(reopened.stats(10_000)["expired_count"], 0)
+
+    def test_block_marker_write_failure_keeps_table_evidence_and_fails_closed(self):
+        q = self.open()
+        item = sample(1)
+        q.put(item, 0)
+        with patch("journal.os.fsync", side_effect=OSError("inject")):
+            with self.assertRaisesRegex(journal.JournalError, "blocked_marker_write"):
+                q.block(item)
+        with self.assertRaisesRegex(journal.JournalError, "blocked_marker_invalid|blocked_evidence_incomplete"):
+            q.blocked_info()
 
     def test_ttl_is_per_enqueue_even_if_wall_clock_moves_backwards(self):
         q = self.open()

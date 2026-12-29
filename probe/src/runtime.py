@@ -328,7 +328,7 @@ def serve(args):
                 finally:
                     pool.submit(journal.close).result()
         except JournalError as exc:
-            blocked = exc.code.startswith("blocked_")
+            blocked = exc.code == "blocked_observation_conflict"
             output({"event": "recovery",
                     "status": "FAILED" if blocked else "JOURNAL_ERROR",
                     "reason": exc.code, "possible_gap": False if blocked else True})
