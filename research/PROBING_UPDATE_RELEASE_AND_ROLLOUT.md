@@ -81,12 +81,13 @@ flowchart LR
 
 #### 4.1.1 Probe 组件 CI 与依赖 PR
 
-项目负责人已授权按产品 §10 连续开发。P1-A 的规则已在 main 复验。P1-B/C 各自交付，沿用双平台检查和独审，不能把预验冒充主线验收。
+项目负责人已授权按产品 §10 连续开发。P1-A 的规则已在 main 复验。P1-B/C/D 各自交付，沿用双平台检查和独审，不能把预验冒充主线验收。
 
 - P1-A 要求完整的 `probe/src/{__main__,config,capabilities,diagnose}.py` 与 `probe/tests/test_probe.py`，同一实现 PR 可同步三份文档和 README，不能混改治理文件。A 只用 Python 3.12 标准库，无依赖安装。由 alert 负责，bot8 独立复核。
 - Ubuntu 24.04 amd64 必需检查运行 `/usr/bin/python3.12 -I .github/check_docs.py BASE HEAD --probe`（本地复跑命令；CI 用对应基线及合并结果 SHA）。无 Probe 时只报告规则验证；存在时即使只改文档也从提交提取源码，检查语法、编译警告和静态导入，再用 zipapp 构建临时 `probe.pyz`。不发布构建产物。
 - 检查器显式使用 UTF-8 输出验收编号。对产物执行 unittest（从发现测试到退出，警告按错误处理，测试和自检进程的标准错误须为空），必须发现并执行全部测试，零测试、跳过、预期失败、错误、超时或提前退出都不算成功。运行 `python3.12 -I -S -B -Werror probe.pyz diagnose --json`，无配置时本机自检成功返回 `status=ok`，`checks` 中 mysql 和 smtp 均为 `not_configured`。构建或任一步失败均阻断 Ubuntu 必需检查。Windows 只验证文档和范围。
-- P1-B 在 A 上要求完整的 `probe/src/{runtime,scheduler,http_provider,storage}.py` 和 `probe/tests/{test_runtime,test_http,test_storage,test_mysql}.py`。P1-C 再要求 `probe/src/journal.py` 与 `probe/tests/{test_journal,test_replay}.py`。各批单独登记，拒绝越级、整批删除、文件缺失、混改治理以及任一测试文件零发现。
+- P1-B 在 A 上要求完整的 `probe/src/{runtime,scheduler,http_provider,storage}.py` 和 `probe/tests/{test_runtime,test_http,test_storage,test_mysql}.py`。P1-C 再要求 `probe/src/journal.py` 与 `probe/tests/{test_journal,test_replay}.py`。P1-D 仅新增 `probe/src/health.py` 和 `probe/tests/test_health.py`。各批单独登记，拒绝越级、整批删除、文件缺失、混改治理以及任一测试文件零发现。
+- 按交付顺序从文件列表推导前置条件。D 的直接基线必须已有完整 A/B/C；同一个 PR 补 C 并新增 D 或移除旧批次都须拒绝。D 和此前各批一样，规则 PR 只验证检查器和现有归档；D 实现 PR 必须通过健康测试和真实 HTTP、MySQL 断库恢复，并保留离线自检。
 - 从 B 起，归档额外包含按 SHA-256 锁定的 PyMySQL 1.2.4 纯 Python wheel。Ubuntu 检查按镜像摘要启动一次性 MySQL 8.4，禁用网络，仅通过临时 Unix socket 和专用测试账号验证，退出清理。无需宿主机数据库或全局安装依赖。真实回环 HTTP、隔离写库、重启与断库为 B 的检查内容，C 再验确认丢失、重放中断与容量缺口。缺驱动、库未就绪、用例未通过都阻断检查。
 - 需要回退时，未引入产品文件可另提 P0 PR 恢复旧规则；引入后先修复或回退至上一份可用实现。禁止直接删除整个组件以跳过检查；首次交付若必须整体撤回，先独立审查专门的撤回规则。
 
