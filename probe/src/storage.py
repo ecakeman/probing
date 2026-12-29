@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import socket
+import threading
 
 import pymysql
 from pymysql.constants import ER
@@ -101,17 +102,38 @@ class Store:
     def __init__(self, *, unix_socket, user, password, database):
         self._socket = unix_socket
         self._options = dict(user=user, password=password, database=database)
+        self._closed = False
+        self._streams = set()
+        self._guard = threading.Lock()
 
     def close(self):
-        """Each operation already closes its own connection."""
+        """Interrupt blocked I/O. An interrupted transaction is never an acknowledgement."""
+        with self._guard:
+            self._closed = True
+            for stream in self._streams:
+                with contextlib.suppress(OSError):
+                    stream.shutdown(socket.SHUT_RDWR)
+
+    @contextlib.contextmanager
+    def _connected(self):
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(1)
+            stream.connect(self._socket)
+            with self._guard:
+                if self._closed:
+                    raise Unavailable(Unavailable.code)
+                self._streams.add(stream)
+            try:
+                yield stream
+            finally:
+                with self._guard:
+                    self._streams.discard(stream)
 
     @contextlib.contextmanager
     def _transaction(self):
         # Own the socket before connect: a failed connect must also close its descriptor.
         try:
-            with socket.socket(socket.AF_UNIX) as stream:
-                stream.settimeout(3)
-                stream.connect(self._socket)
+            with self._connected() as stream:
                 with pymysql.connect(**self._options, defer_connect=True, autocommit=False,
                                      read_timeout=3, write_timeout=3,
                                      cursorclass=pymysql.cursors.DictCursor) as db:

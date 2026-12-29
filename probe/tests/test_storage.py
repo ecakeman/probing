@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import socket
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -151,10 +153,13 @@ class StorageTest(unittest.TestCase):
         args = SimpleNamespace(config="candidate", policy=["policy"], local=["local"],
                                json=True, init_db=False)
 
-        async def collide(config, sequence, previous, store, output):
+        async def collide(config, sequence, previous, store, output, journal, pool):
             store.append(first | mutation)
 
-        with (patch.object(runtime, "bindings", return_value=(plan, "config", db)),
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        journal = dict(path=root.name + "/journal.db", max_bytes=65536, ttl_ms=60000)
+        with (patch.object(runtime, "bindings", return_value=(plan, "config", db, journal)),
               patch.dict(os.environ, PROBING_MYSQL_PASSWORD=self.options["password"]),
               patch.object(runtime, "watch", collide), patch("sys.stdout", new_callable=io.StringIO),
               patch("sys.stderr", new_callable=io.StringIO) as stream):
@@ -230,6 +235,21 @@ class StorageTest(unittest.TestCase):
         self.store.append(sample)
         self.assertEqual(self.state()["observation_count"], 1)
         self.assertEqual(self.store.activate(self.probe, 1, "one", {}), 1)
+
+    def test_shutdown_interrupts_an_unresponsive_database(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as idle:
+            path = tmp + "/idle.sock"
+            idle.bind(path)
+            idle.listen(1)
+            idle.settimeout(3)
+            store = storage.Store(**(self.options | {"unix_socket": path}))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(store.append, self.sample(1))
+                stream, _ = idle.accept()
+                with stream:
+                    store.close()
+                    with self.assertRaises(storage.Unavailable):
+                        pending.result(timeout=1)
 
     def test_real_socket_failure_does_not_report_success_or_expose_credentials(self):
         missing = self.options["unix_socket"] + ".missing"

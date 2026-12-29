@@ -2,7 +2,7 @@
 
 探诊面向自管服务器的运维人员。客户服务器上的 **Probe** 负责监测、诊断和邮件提醒；工作电脑上的 **Client** 用来配置和查看证据。关掉 Client，Probe 仍应独立运行。厂商只分发更新。
 
-**当前可用：Probe 离线预检与本机 HTTP 观测。** Ubuntu 24.04 LTS amd64，Python 3.12。预检只需标准库；前台采样还需 PyMySQL 1.2.4 和本机 MySQL 8.4。本批不含 Client 或安装包。
+**当前可用：Probe 离线预检、本机 HTTP 观测与断库补交。** Ubuntu 24.04 LTS amd64，Python 3.12。预检只需标准库；前台采样还需 PyMySQL 1.2.4 和本机 MySQL 8.4。本批不含 Client 或安装包。
 
 在仓库根目录执行：
 
@@ -50,6 +50,7 @@ python3.12 -I -S -B probe/src diagnose --policy /tmp/policy.json --json
 ~~~json
 {
   "schema_version": 1, "probe_id": "local-probe",
+  "journal": {"path": "/var/lib/probing/private/recovery.db", "max_bytes": 1048576, "ttl_ms": 600000},
   "mysql": {"unix_socket": "/run/mysqld/mysqld.sock", "user": "probing", "database": "probing"},
   "targets": [{
     "target_id": "health-1", "service_id": "api", "port": 8080,
@@ -58,13 +59,17 @@ python3.12 -I -S -B probe/src diagnose --policy /tmp/policy.json --json
 }
 ~~~
 
+先将 `journal.path` 改为本机专用路径，预建由运行用户持有、权限为 `0700` 的目录。文件由 Probe 以 `0600` 创建，禁用链接和网络共享。沿用 B 的配置时须补上 `journal`，保留原 `probe_id` 和数据库。示例中的 1 MiB 仅限 SQLite 主文件，另留回滚文件空间；十分钟从每条记录入队时起算。两项均为测试值。
+
 在专用 Python 3.12 虚拟环境中安装 `PyMySQL==1.2.4`。用本机受控的环境变量 `PROBING_MYSQL_PASSWORD` 提供密码，不写入 JSON 或命令行。首轮显式加 `--init-db` 建缺少的表，需要该库的建表与引用权限；常规运行省略此选项，使用仅能查询、插入和更新业务表的账户。将路径替换为实际文件：
 
 ~~~sh
 python3.12 -I -B probe/src run candidate.json --policy policy.json --local local.json --init-db --json
 ~~~
 
-启动时核对配置版本和摘要。相同版本可按原内容重启，改端口、路径、阈值或预算须递增版本。运行中每行一个事件，按 Ctrl+C 停止。`HEALTHY`、`UNHEALTHY` 是本次有效观测；超时为 `UNAVAILABLE`。`DB_DEGRADED` 表示数据库未确认，不能用来判断服务故障。本批不会重放未确认的记录。
+启动时核对配置版本和摘要。相同版本可按原内容重启，改端口、路径、阈值或预算须递增版本。运行中每行一个事件，按 Ctrl+C 停止。`HEALTHY`、`UNHEALTHY` 是本次有效观测；超时为 `UNAVAILABLE`。`DB_DEGRADED` 表示数据库未确认，不能用来判断服务故障。启动时必须能连接 MySQL。运行中断库时先查看 `journal.pending` 和 `oldest_age_ms`。重启要用原日志路径。恢复后按原 ID 补交，`replay` 表示确认，`committed=false` 时不能认作已落库。
+
+日志满时保留旧项、拒收新项；到期移除并累计 `gap_count`，用 `last_gap` 区分 `capacity` 与 `ttl`。`JOURNAL_ERROR` 表示无法可靠继续，可能有缺口。先保留日志及其旁文件，检查权限、空间、数据库和冲突审计；排障后使用相同配置重启。不要删除日志或用旧版覆盖游标。
 
 | 按顺序阅读 | 用它回答什么 |
 | --- | --- |

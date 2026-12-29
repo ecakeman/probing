@@ -5,11 +5,13 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import signal
 import socket
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from capabilities import VERSION
 from config import Rejected, _fields, _identifier, _integer, _read, load_policy, validate
@@ -21,9 +23,17 @@ def bindings(policy_path, candidate_path, local_path):
     if "mysql" not in policy.configured:
         raise Rejected("policy.configured_dependencies", "missing_mysql", "运行策略必须声明 MySQL")
     doc = _read(local_path, "local")
-    _fields(doc, "local", ("schema_version", "probe_id", "mysql", "targets"))
+    _fields(doc, "local", ("schema_version", "probe_id", "mysql", "targets", "journal"))
     _integer(doc["schema_version"], "local.schema_version", (1, 1))
     probe = _identifier(doc["probe_id"], "local.probe_id")
+    journal = doc["journal"]
+    _fields(journal, "local.journal", ("path", "max_bytes", "ttl_ms"))
+    path = journal["path"]
+    if (not isinstance(path, str) or not os.path.isabs(path) or not path.isprintable()
+            or os.path.normpath(path) != path or len(path.encode()) > 4095):
+        raise Rejected("local.journal.path", "invalid_path", "需要私有目录内的本机绝对路径")
+    _integer(journal["max_bytes"], "local.journal.max_bytes", (65536, 1 << 30))
+    _integer(journal["ttl_ms"], "local.journal.ttl_ms", (1, 604_800_000))
     db = doc["mysql"]
     _fields(db, "local.mysql", ("unix_socket", "user", "database"))
     for field in ("user", "database"):
@@ -54,7 +64,24 @@ def bindings(policy_path, candidate_path, local_path):
     config = {"probe_id": probe, "revision": approved["revision"], "capability_version": VERSION,
               "targets": sorted(bound, key=lambda t: t["target_id"])}
     encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
-    return config, hashlib.sha256(encoded).hexdigest(), db
+    return config, hashlib.sha256(encoded).hexdigest(), db, journal
+
+
+def replay_one(journal, store, now_ms, pool=None):
+    """A failed or ambiguous MySQL commit must leave the original envelope intact."""
+    def local(operation, *args):
+        if pool is None:  # Caller owns the SQLite connection.
+            return operation(*args)
+        return pool.submit(operation, *args).result()
+
+    sample = local(journal.claim, now_ms)
+    if sample is not None:
+        try:
+            store.append(sample)
+            local(journal.ack, sample)
+        finally:
+            local(journal.release)
+    return sample
 
 
 def report(event, as_json):
@@ -66,10 +93,19 @@ def report(event, as_json):
         print(f"{event['target_id']} #{event['sequence']} {event['status']} ({event['reason']}) "
               f"· 最近有效 {event['last_valid_status'] or '未知'} · {event['freshness']} "
               f"· 最近成功时间(ms) {event['last_success_ms']} "
-              f"· MySQL {event['database']} · 未确认 {event['unconfirmed']} "
+              f"· MySQL {event['database']} · 本次{'已确认' if event['committed'] else '未确认'} "
+              f"· 积压 {event['unconfirmed']} "
               f"· {event['observation_id']}", flush=True)
+    elif event["event"] == "replay":
+        print(f"已补交 #{event['sequence']} {event['observation_id']}", flush=True)
+    elif event.get("possible_gap"):
+        print(event["status"], event["reason"], "本机日志不可用，可能有数据缺口，已停止采样", flush=True)
     else:
-        print(event["status"], flush=True)
+        print(event["status"], event.get("reason", ""), flush=True)
+    if not as_json and "journal" in event:
+        info = event["journal"]
+        print(f"待补交 {info['pending']} · 最久等待(ms) {info['oldest_age_ms']} "
+              f"· 累计缺口 {info['gap_count']} · 原因 {info['last_gap'] or '无'}", flush=True)
 
 
 class History:
@@ -79,19 +115,28 @@ class History:
         self.valid_at = previous.get("last_valid_ms")
         self.status = previous.get("last_valid_status")
         self.success = previous.get("last_success_ms")
+        self.valid_sequence = previous.get("last_valid_sequence", 0)
+        self.success_sequence = previous.get("last_success_sequence", 0)
 
     def record(self, sample, now):
-        if sample["status"] in ("HEALTHY", "UNHEALTHY"):
+        sequence = sample["sequence"]
+        if sample["status"] in ("HEALTHY", "UNHEALTHY") and sequence > self.valid_sequence:
+            self.valid_sequence = sequence
             self.valid_at = sample["observed_ms"]
             self.status = sample["status"]
-            if self.status == "HEALTHY":
-                self.success = self.valid_at
+        if sample["status"] == "HEALTHY" and sequence > self.success_sequence:
+            self.success_sequence = sequence
+            self.success = sample["observed_ms"]
         fresh = self.valid_at is not None and 0 <= now - self.valid_at < sample["stale_ms"]
         return {"last_valid_status": self.status, "last_success_ms": self.success,
                 "last_valid_ms": self.valid_at, "freshness": "FRESH" if fresh else "STALE"}
 
 
-async def watch(config, sequence, previous, store, output):
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+async def watch(config, sequence, previous, store, output, journal, pool):
     import scheduler
     import storage
 
@@ -100,40 +145,98 @@ async def watch(config, sequence, previous, store, output):
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     histories = {t["target_id"]: History(previous.get(t["target_id"], {})) for t in config["targets"]}
-    unconfirmed = failures = 0
-    retry_at = 0
+    wake = asyncio.Event()
+    wake.set()
+    failures = 0
+    display = asyncio.Lock()
+    # Hold at most one schedule's worth of results for immediate confirmation. The
+    # durable FIFO, never this display buffer, owns all delivery attempts.
+    waiting = {}
+
+    def observation(sample, stats, *, committed=False, queued=True):
+        summary = histories[sample["target_id"]].record(sample, now_ms())
+        output({"event": "observation", **sample, **summary, "committed": committed,
+                "database": "DB_DEGRADED" if failures else "OK",
+                "unconfirmed": stats["pending"], "journal": stats, "accepted_by_journal": queued})
+
+    def flush_waiting(stats):
+        for sample in waiting.values():
+            observation(sample, stats)
+        waiting.clear()
 
     async def emit(target, planned_ms, result):
-        nonlocal sequence, unconfirmed, failures, retry_at
+        nonlocal sequence
         sequence += 1
         sample = {
             "observation_id": str(uuid.uuid4()), "probe_id": config["probe_id"],
             "sequence": sequence, "revision": config["revision"],
             "service_id": target["service_id"], "target_id": target["target_id"],
-            "planned_ms": planned_ms,
-            "stale_ms": target["stale_ms"], **result,
+            "planned_ms": planned_ms, "stale_ms": target["stale_ms"], **result,
         }
-        committed = False
-        if loop.time() >= retry_at:
-            try:
-                await asyncio.to_thread(store.append, sample)
-            except storage.Unavailable:
-                failures = min(failures + 1, 6)
-                retry_at = loop.time() + 0.25 * 2 ** failures
-            else:
-                failures = 0
-                committed = True
-        if not committed:
-            unconfirmed += 1
-        summary = histories[target["target_id"]].record(sample, time.time_ns() // 1_000_000)
-        output({"event": "observation", **sample, **summary, "committed": committed,
-                "database": "OK" if committed else "DB_DEGRADED", "unconfirmed": unconfirmed})
 
-    await scheduler.run(config["targets"], emit, stop)
+        async with display:
+            accepted = await loop.run_in_executor(pool, journal.put, sample, now_ms())
+            if failures or not accepted or len(waiting) >= len(histories):
+                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                flush_waiting(stats)
+                observation(sample, stats, queued=accepted)
+            else:
+                waiting[sequence] = sample
+            wake.set()
+
+    async def drain():
+        nonlocal failures
+        while not stop.is_set():
+            await wake.wait()
+            wake.clear()
+            try:
+                row = await asyncio.to_thread(replay_one, journal, store, now_ms(), pool)
+            except storage.Unavailable:
+                failures = min(6, failures + 1)
+                backoff = random.uniform(0.125, 0.25) * 2 ** failures
+                async with display:
+                    stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                    flush_waiting(stats)
+                    output({"event": "recovery", "status": "DB_DEGRADED", "journal": stats,
+                            "retry_ms": round(backoff * 1000)})
+                await asyncio.sleep(backoff)
+                wake.set()
+                continue
+            async with display:
+                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                if row is None:
+                    if not stats["pending"] and waiting:
+                        flush_waiting(stats)  # Expired before delivery.
+                    continue
+                failures = 0
+                if waiting.pop(row["sequence"], None) is not None:
+                    observation(row, stats, committed=True)
+                else:
+                    if row["revision"] == config["revision"] and row["target_id"] in histories:
+                        histories[row["target_id"]].record(row, now_ms())
+                    output({"event": "replay", "observation_id": row["observation_id"],
+                            "sequence": row["sequence"], "revision": row["revision"],
+                            "committed": True, "journal": stats})
+                wake.set()
+
+    tasks = [asyncio.create_task(drain()),
+             asyncio.create_task(scheduler.run(config["targets"], emit, stop))]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        stop.set()
+        store.close()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def serve(args):
-    config, digest, db = bindings(args.policy[0], args.config, args.local[0])
+    from journal import Journal, JournalError
+
+    config, digest, db, options = bindings(args.policy[0], args.config, args.local[0])
     password = os.environ.get("PROBING_MYSQL_PASSWORD")
     if not password:
         raise Rejected("local.mysql", "missing_secret", "未设置本机 MySQL 凭据")
@@ -159,13 +262,24 @@ def serve(args):
         sink = logging.StreamHandler()
         audit.addHandler(sink)
         try:
-            if args.init_db:
-                store.initialize()
-            sequence = store.activate(probe, config["revision"], digest, config)
-            previous = store.history(probe, config["revision"])
-            output({"event": "activated", "probe_id": probe, "revision": config["revision"],
-                    "config_hash": digest, "sequence": sequence})
-            asyncio.run(watch(config, sequence, previous, store, output))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                journal = pool.submit(Journal, probe_id=probe, **options).result()
+                try:
+                    if args.init_db:
+                        store.initialize()
+                    sequence = store.activate(probe, config["revision"], digest, config)
+                    sequence = max(sequence, pool.submit(lambda: journal.cursor).result())
+                    previous = store.history(probe, config["revision"])
+                    output({"event": "activated", "probe_id": probe, "revision": config["revision"],
+                            "config_hash": digest, "sequence": sequence,
+                            "journal": pool.submit(journal.stats, now_ms()).result()})
+                    asyncio.run(watch(config, sequence, previous, store, output, journal, pool))
+                finally:
+                    pool.submit(journal.close).result()
+        except JournalError as exc:
+            output({"event": "recovery", "status": "JOURNAL_ERROR", "reason": exc.code,
+                    "possible_gap": True})
+            return 1
         except storage.Conflict as exc:
             raise Rejected("config.revision", exc.code, "版本或观测与已有记录冲突") from None
         except storage.Unavailable:
