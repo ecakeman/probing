@@ -171,6 +171,7 @@ class StorageTest(unittest.TestCase):
                     "status": "SKIPPED", "reason": reason, "http_status": None,
                     "duration_ms": 0, "observed_ms": observed,
                 })
+            await asyncio.sleep(0.2)
 
         from journal import Journal
         with tempfile.TemporaryDirectory() as root:
