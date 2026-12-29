@@ -185,8 +185,15 @@ class StorageTest(unittest.TestCase):
         self.assertEqual([event["last_valid_status"] for event in output if event["event"] == "observation"], ["HEALTHY"] * 2)
         self.assertEqual([event["last_success_ms"] for event in output if event["event"] == "observation"],
                          [healthy["observed_ms"]] * 2)
-        self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations WHERE probe_id = %s ORDER BY `sequence`", (self.probe,))
-        self.assertEqual(self.cursor.fetchall(), [
+        deadline = time.monotonic() + 2
+        rows = []
+        while time.monotonic() < deadline:
+            self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations WHERE probe_id = %s ORDER BY `sequence`", (self.probe,))
+            rows = self.cursor.fetchall()
+            if len(rows) == 3:
+                break
+            time.sleep(0.02)
+        self.assertEqual(rows, [
             {"status": "HEALTHY", "reason": "ok", "http_status": 200, "duration_ms": 10},
             {"status": "SKIPPED", "reason": "target_busy", "http_status": None, "duration_ms": 0},
             {"status": "SKIPPED", "reason": "concurrency_limit", "http_status": None, "duration_ms": 0},
