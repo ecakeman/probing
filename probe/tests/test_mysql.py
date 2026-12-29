@@ -388,6 +388,17 @@ class MySQLAcceptanceTest(unittest.TestCase):
                           (PROBE_ID,))[0][0]
 
     def test_real_http_mysql_restart_rejection_and_outage(self):
+        # An unavailable socket must prevent activation and any HTTP request.
+        self.link.unlink()
+        startup_outage = self.start()
+        startup = startup_outage.next_event(time.monotonic() + 4)
+        self.assertEqual(startup, {"event": "startup", "status": "DB_DEGRADED",
+                                   "activated": None})
+        startup_outage.finish(1)
+        self.assertFalse(any(session == startup_outage.fixture_session
+                             for session, *_ in self.server.requests))
+        self.link.symlink_to(self.socket)
+
         proc = self.start(initialize=True)
         digest = self.activate(proc)
         self.observation(proc, self.server.switch(200), 200, "HEALTHY")

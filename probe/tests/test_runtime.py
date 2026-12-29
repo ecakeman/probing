@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from config import Rejected
 from runtime import History, bindings, report, serve
+import storage
 
 
 class RuntimeTest(unittest.TestCase):
@@ -79,6 +80,32 @@ class RuntimeTest(unittest.TestCase):
                     serve(self.args)
             self.assertEqual(rejection.exception.code, "already_running")
             store.assert_not_called()
+
+    def test_startup_database_outage_does_not_schedule_or_sample(self):
+        self.save()
+        for initialize in (True, False):
+            with self.subTest(initialize=initialize):
+                self.args.init_db = initialize
+                with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
+                      patch("storage.Store") as store_class, patch("runtime.watch") as watch,
+                      patch("sys.stdout", new_callable=io.StringIO) as output):
+                    store = store_class.return_value
+                    failure = store.initialize if initialize else store.activate
+                    failure.side_effect = storage.Unavailable()
+                    self.assertEqual(serve(self.args), 1)
+
+                self.assertEqual(json.loads(output.getvalue()), {
+                    "event": "startup", "status": "DB_DEGRADED", "activated": None,
+                })
+                if initialize:
+                    store.initialize.assert_called_once_with()
+                    store.activate.assert_not_called()
+                else:
+                    store.initialize.assert_not_called()
+                    store.activate.assert_called_once()
+                store.close.assert_called_once_with()
+                watch.assert_not_called()
+        self.args.init_db = True
 
     def test_delayed_health_and_last_valid_failure_in_default_output(self):
         history = History({})
