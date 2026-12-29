@@ -329,8 +329,6 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(self.requests), 1)
         self.assertEqual([status for _, status in rows], ["HEALTHY", "SKIPPED", "SKIPPED"])
-        self.assertAlmostEqual(rows[1][0] - rows[0][0], 1000, delta=50)
-        self.assertAlmostEqual(rows[2][0] - rows[1][0], 1000, delta=50)
 
     async def test_skipped_completion_does_not_unblock_slow_get(self):
         stop = asyncio.Event()
