@@ -1,6 +1,6 @@
-"""Built-in preflight capabilities. This build contains no sampling provider."""
+"""Built-in provider and preflight capabilities."""
 
-VERSION = "0.1.0-dev"
+VERSION = "0.2.0-dev"
 SCHEMA_VERSION = 1
 VALIDATORS = ("http",)
 DEPENDENCIES = ("mysql", "smtp")
@@ -18,7 +18,8 @@ def capabilities():
         "schema_version": SCHEMA_VERSION,
         "offline": True,
         "validation_providers": list(VALIDATORS),
-        "sampling_providers": [],
+        "sampling_providers": ["http"],
+        "sampling_scope": "loopback_only",
         "limits": {
             "input_bytes": MAX_INPUT,
             "targets": MAX_TARGETS,
