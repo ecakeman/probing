@@ -71,7 +71,7 @@ python3.12 -I -B probe/src run candidate.json --policy policy.json --local local
 
 日志满时保留旧项、拒收新项；到期移除并累计 `gap_count`，用 `last_gap` 区分 `capacity` 与 `ttl`。`JOURNAL_ERROR` 表示无法可靠继续，可能有缺口。先保留日志及其旁文件，检查权限、空间、数据库和冲突审计；排障后使用相同配置重启。不要删除日志或用旧版覆盖游标。
 
-同一 observation ID 或 Probe/序号出现异内容时会审计 ID 与序号并持久阻断队首；阻断项不会因 TTL、停机、重启或换 revision 被清理，也不会让后续队列项绕过。出现 `blocked_observation_conflict`/`JOURNAL_ERROR` 后停止并非零退出，人工核对原 Probe、MySQL 两侧唯一键、日志主旁文件、游标与缺口；只有确认原行已提交或同内容幂等后，才能按受控流程清除阻断。
+同一 observation ID 或 Probe/序号出现异内容时会审计 ID 与序号并持久阻断队首；阻断标记与原文写入受保护的 `recovery.db-blocked` 旁文件，写标记失败也必须保留现场并报错。阻断项不会因 TTL、停机、重启或换 revision 被清理，也不会让后续队列项绕过。出现 `blocked_observation_conflict`/`JOURNAL_ERROR` 后停止并非零退出，人工核对原 Probe、MySQL 两侧唯一键、日志主旁文件、阻断旁文件、游标与缺口；只有确认原行已提交或同内容幂等后，才能按受控流程清除阻断。
 
 | 按顺序阅读 | 用它回答什么 |
 | --- | --- |

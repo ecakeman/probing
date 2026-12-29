@@ -14,7 +14,7 @@ from uuid import UUID
 
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-_SIDECARS = ("-journal", "-wal", "-shm")
+_SIDECARS = ("-journal", "-wal", "-shm", "-blocked")
 _audit = logging.getLogger("storage.audit")
 _audit.addHandler(logging.NullHandler())
 _FIELDS = {"observation_id", "probe_id", "sequence", "target_id", "service_id", "revision",
@@ -129,6 +129,7 @@ class Journal:
                 or not _integer(max_bytes, 65536, 1 << 30) or not _integer(ttl_ms, 1, 604_800_000)):
             raise JournalError("invalid_config")
         self._probe = probe_id
+        self._path = Path(path)
         self._ttl = ttl_ms
         self._inflight = 0
         with _errors(), ExitStack() as resources:
@@ -235,6 +236,18 @@ class Journal:
 
     def blocked_info(self):
         """Read a persisted conflict without expiring or mutating the queue."""
+        marker = Path(str(self._path) + "-blocked")
+        try:
+            with marker.open("r", encoding="utf-8") as stream:
+                value = json.load(stream)
+            if (not isinstance(value, dict) or set(value) != {"sequence", "observation_id", "reason", "body"}
+                    or type(value["sequence"]) is not int or not isinstance(value["observation_id"], str)
+                    or not isinstance(value["reason"], str) or not isinstance(value["body"], str)):
+                raise JournalError("blocked_marker_invalid")
+            return {"sequence": value["sequence"], "observation_id": value["observation_id"],
+                    "reason": value["reason"]}
+        except FileNotFoundError:
+            pass
         with _errors():
             row = self._db.execute("SELECT seq, id, reason FROM blocked ORDER BY seq LIMIT 1").fetchone()
             return ({"sequence": row[0], "observation_id": row[1], "reason": row[2]}
@@ -243,6 +256,25 @@ class Journal:
     def block(self, sample, reason="observation_conflict"):
         """Persist a terminal conflict so TTL/restart cannot bypass its head."""
         row = _pack(sample, self._probe)
+        marker = Path(str(self._path) + "-blocked")
+        payload = json.dumps({"sequence": row[0], "observation_id": row[1],
+                              "reason": reason, "body": row[2]}, sort_keys=True, separators=(",", ":"))
+        try:
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except BaseException:
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+                raise JournalError("blocked_marker_write") from None
         with _errors(), self._db as db:
             head = db.execute("SELECT seq, id, body FROM queue ORDER BY seq LIMIT 1").fetchone()
             if head != row:

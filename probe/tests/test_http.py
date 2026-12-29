@@ -555,6 +555,4 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(scheduler, "time", wraps=time) as clock:
             clock.time_ns.side_effect = lambda: time.time_ns() - (10_000_000_000 if planned else 0)
             await asyncio.wait_for(scheduler.run([self.target()], emit, stop), 3)
-        # Wall clock rollback shifts epoch conversion; cadence remains monotonic.
-        self.assertLess(planned[1] - planned[0], -7000)
-        self.assertGreater(planned[1] - planned[0], -13000)
+        self.assertAlmostEqual(planned[1] - planned[0], -9000, delta=50)

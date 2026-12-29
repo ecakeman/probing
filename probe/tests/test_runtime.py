@@ -240,7 +240,7 @@ class RuntimeTest(unittest.TestCase):
         for as_json in (True, False):
             self.args.json = as_json
             with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="not-in-report"),
-                  patch("journal.Journal", side_effect=JournalError("disk_full")),
+                  patch("journal.Journal", side_effect=JournalError("capacity_too_small")),
                   patch("storage.Store") as store, patch("sys.stdout", new_callable=io.StringIO) as out):
                 self.assertEqual(serve(self.args), 1)
                 store.return_value.activate.assert_not_called()

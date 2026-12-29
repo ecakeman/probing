@@ -257,10 +257,9 @@ class MySQLAcceptanceTest(unittest.TestCase):
                    "--json"]
         if initialize:
             command.append("--init-db")
-        with self.server.lock:
-            self.next_request = len(self.server.requests)
+        proc_session = self.server.begin_session()
         proc = JsonProcess(command, self.root, self.deadline)
-        proc.fixture_session = self.server.begin_session()
+        proc.fixture_session = proc_session
         proc.activation_sequence = None
         self.addCleanup(proc.close)
         return proc
@@ -322,9 +321,10 @@ class MySQLAcceptanceTest(unittest.TestCase):
             ordinal = sum(1 for prior in proc.history if prior.get("event") == "observation"
                           and prior["sequence"] > proc.activation_sequence
                           and prior["sequence"] <= event["sequence"]
-                          and prior["status"] != "SKIPPED") if hasattr(proc, "history") else 1
+                          and prior["status"] != "SKIPPED")
             request = self.server.request_for(proc.fixture_session, ordinal)
             self.assertIsNotNone(request, "Missing HTTP request generation")
+            self.assertEqual(request, (boundary, mode), "HTTP request generation/session mismatch")
             _phase, response = request
             if event["status"] in ("HEALTHY", "UNHEALTHY"):
                 self.assertEqual(event["last_valid_status"], event["status"])
@@ -338,8 +338,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
                 elif self.last_valid is not None:
                     self.assertEqual(success_ms, self.last_valid[1])
                 self.last_valid = (event["status"], success_ms)
-            if event["status"] == status and response == mode:
-                self.assertEqual(response, mode)
+            if event["status"] == status and request == (boundary, mode):
                 break
         actual_database = event.get("database")
         self.assertIn(actual_database, ("OK", "DB_DEGRADED"))

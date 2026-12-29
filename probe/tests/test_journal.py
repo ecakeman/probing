@@ -86,6 +86,19 @@ options, item = json.load(sys.stdin)
         self.assertEqual(q.peek(1), original)
         self.assertEqual(q.stats(1)["gap_count"], 0)
 
+    def test_blocked_head_marker_survives_close_and_ttl(self):
+        q = self.open()
+        item = sample(1)
+        self.assertTrue(q.put(item, 0))
+        q.block(item)
+        self.assertEqual(q.blocked_info()["sequence"], 1)
+        q.close()
+        reopened = self.open()
+        self.assertEqual(reopened.blocked_info()["observation_id"], item["observation_id"])
+        with self.assertRaisesRegex(journal.JournalError, "blocked_observation_conflict"):
+            reopened.claim(10_000)
+        self.assertEqual(reopened.stats(10_000)["expired_count"], 0)
+
     def test_ttl_is_per_enqueue_even_if_wall_clock_moves_backwards(self):
         q = self.open()
         first, second = sample(1), sample(2)
