@@ -110,6 +110,15 @@ options, item = json.load(sys.stdin)
         with self.assertRaisesRegex(journal.JournalError, "blocked_marker_invalid|blocked_evidence_incomplete"):
             q.blocked_info()
 
+    def test_truncated_block_marker_is_structured_journal_error(self):
+        q = self.open()
+        item = sample(1)
+        q.put(item, 0)
+        q.block(item)
+        Path(str(self.path) + "-blocked").write_text("{", encoding="utf-8")
+        with self.assertRaisesRegex(journal.JournalError, "blocked_marker_invalid"):
+            q.blocked_info()
+
     def test_ttl_is_per_enqueue_even_if_wall_clock_moves_backwards(self):
         q = self.open()
         first, second = sample(1), sample(2)

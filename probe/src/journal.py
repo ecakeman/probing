@@ -248,6 +248,8 @@ class Journal:
             marker_row = (value["sequence"], value["observation_id"], value["body"], value["reason"])
         except FileNotFoundError:
             pass
+        except (json.JSONDecodeError, UnicodeError, ValueError, OSError):
+            raise JournalError("blocked_marker_invalid") from None
         with _errors():
             table_row = self._db.execute("SELECT seq, id, body, reason FROM blocked ORDER BY seq LIMIT 1").fetchone()
             if marker_row is None and table_row is None:
