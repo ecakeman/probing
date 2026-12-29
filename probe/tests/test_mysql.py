@@ -439,7 +439,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
         # Recovery may emit unconfirmed observations before it catches up. Use
         # buffered events too; don't require a fresh tick after the SELECTs.
         while first is None or not first["committed"]:
-            first = self.observation(proc, 0, 200, "HEALTHY", database=None, deadline=deadline)
+            first = self.observation(proc, self.server.phase, 200, "HEALTHY", database=None, deadline=deadline)
 
     def stopped_journal_state(self, proc):
         from journal import Journal
@@ -518,7 +518,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
         # Verify online recovery on disk before a different process can drain it.
         proc = self.start()
         self.assertEqual(self.activate(proc), digest)
-        self.observation(proc, 0, 200, "HEALTHY")
+        self.observation(proc, self.server.phase, 200, "HEALTHY")
         self.link.unlink()
         offline = self.observation(proc, self.server.switch(200), 200, "HEALTHY", "DB_DEGRADED")
         proc.finish(0, terminate=True)
@@ -538,7 +538,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.assertEqual(self.activate(proc), digest)
         deadline = min(self.deadline, time.monotonic() + 4)
         # Take the first new observation, even if it was already buffered.
-        first = self.observation(proc, 0, 200, "HEALTHY", database=None,
+        first = self.observation(proc, self.server.phase, 200, "HEALTHY", database=None,
                                  expected_sequence=cursor + 1, deadline=deadline)
         self.wait_for_recovery(proc, offline, first=first, deadline=deadline)
         self.stop_and_check_drained(proc)

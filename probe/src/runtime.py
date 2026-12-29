@@ -93,7 +93,9 @@ def replay_one(journal, store, now_ms, pool=None):
                         "observation_conflict journal_block_failed observation_id=%s sequence=%s",
                         sample["observation_id"], sample["sequence"])
                     raise
-                raise
+                error = storage.Conflict("blocked_observation_conflict")
+                error.replay_blocked = True
+                raise error from None
             local(journal.ack, sample)
         finally:
             if not retain_head:
@@ -330,6 +332,10 @@ def serve(args):
                     "possible_gap": True})
             return 1
         except storage.Conflict as exc:
+            if getattr(exc, "replay_blocked", False):
+                output({"event": "recovery", "status": "FAILED",
+                        "reason": "blocked_observation_conflict", "possible_gap": False})
+                return 1
             raise Rejected("config.revision", exc.code, "版本或观测与已有记录冲突") from None
         except storage.Unavailable:
             output({"event": "startup", "status": "DB_DEGRADED", "activated": None})
