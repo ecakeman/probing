@@ -201,13 +201,15 @@ class ReplayTest(unittest.TestCase):
             # The conflicting envelope is newer than the committed row but keeps
             # the same identity/sequence, so replay must stop at the head.
             self.assertTrue(queue.put(conflicting, NOW))
-            self.assertTrue(queue.put(tail, NOW + 90_000))
+            self.assertTrue(queue.put(tail, NOW + 50_000))
+            self.assertEqual(queue.peek(NOW + 50_000), conflicting)
+            with self.assertRaises(storage.Conflict):
+                self.store.append(conflicting)
             with self.assertLogs("storage.audit", level="WARNING") as audit:
                 with self.assertRaises(storage.Conflict) as error:
                     runtime.replay_one(queue, self.store, NOW + 50_000)
             self.assertEqual(error.exception.code, "observation_conflict")
             self.assertIn(conflicting["observation_id"], audit.output[0])
-            self.assertEqual(queue.peek(NOW + 50_000), conflicting)
             # The head has now crossed TTL while the tail is still within TTL.
             stats = queue.stats(NOW + 101_000)
             self.assertEqual(stats["expired_count"], 1)
