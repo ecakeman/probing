@@ -105,6 +105,7 @@ class RuntimeTest(unittest.TestCase):
         history.record(dict(sequence=2, observed_ms=2200, status="UNHEALTHY", stale_ms=500), 2200)
         sample = dict(sequence=3, observed_ms=2300, status="UNAVAILABLE", stale_ms=500)
         event = dict(event="observation", target_id="api", observation_id="test", committed=True,
+                     accepted_by_journal=True,
                      reason="timeout", database="OK", unconfirmed=0, **sample, **history.record(sample, 2300))
         with patch("sys.stdout", new_callable=io.StringIO) as output:
             report(event, False)
@@ -180,3 +181,131 @@ class RuntimeTest(unittest.TestCase):
                     self.assertIs(event["possible_gap"], True)
                 else:
                     self.assertIn("可能有数据缺口", out.getvalue())
+
+    def run_service(self, schedule, append, *, identity=None, ttl_ms=60_000):
+        self.local["journal"]["ttl_ms"] = ttl_ms
+        self.save()
+        with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="not-in-audit"),
+              patch("storage.Store") as store, patch("scheduler.run", schedule),
+              patch("sys.stdout", new_callable=io.StringIO) as out,
+              patch("sys.stderr", new_callable=io.StringIO) as audit):
+            store.return_value.activate.return_value = 0
+            store.return_value.history.return_value = {}
+            store.return_value.append.side_effect = append
+            if identity:
+                with patch("runtime.uuid.uuid4", return_value=identity):
+                    result = serve(self.args)
+            else:
+                result = serve(self.args)
+            return result, [json.loads(line) for line in out.getvalue().splitlines()], audit.getvalue()
+
+    @staticmethod
+    async def submit(emit, target):
+        await emit(target, 1000, dict(status="HEALTHY", reason="http_ok", http_status=200,
+                                      duration_ms=1, observed_ms=1001))
+
+    def test_expiry_during_backoff_reports_gap_before_another_tick(self):
+        import asyncio
+        import storage
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            await asyncio.sleep(0.1)
+            clock[0] += 200
+            await asyncio.sleep(0.6)
+            stop.set()
+
+        # Use a controllable clock; do not let a host UTC adjustment hide expiry.
+        clock = [10_000]
+
+        def unavailable(sample):
+            clock[0] += 1
+            raise storage.Unavailable()
+
+        def now():
+            return clock[0]
+
+        with patch("runtime.now_ms", now):
+            code, events, _ = self.run_service(schedule, unavailable, ttl_ms=100)
+        self.assertEqual(code, 0)
+        self.assertEqual(events[-1]["journal"]["expired_count"], 1)
+        self.assertEqual(events[-1]["journal"]["pending"], 0)
+        self.assertEqual(events[-1]["status"], "DB_DEGRADED")
+
+    def test_journal_collision_audited_at_cli_without_payload(self):
+        import storage
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            await self.submit(emit, targets[0])
+
+        identity = "39888480-b3ed-41cd-8ac4-44214ece4088"
+        code, events, audit = self.run_service(schedule, storage.Unavailable(), identity=identity)
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["reason"], "observation_conflict")
+        self.assertEqual(audit.strip(), f"observation_conflict observation_id={identity} sequence=2")
+
+    def test_shutdown_reports_first_sample_waiting_for_ack(self):
+        import asyncio
+        import threading
+        import storage
+
+        blocked = threading.Event()
+
+        def stalled(sample):
+            blocked.set()
+            threading.Event().wait(0.2)
+            raise storage.Unavailable()
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            self.assertTrue(await asyncio.to_thread(blocked.wait, 1))
+            stop.set()
+
+        code, events, _ = self.run_service(schedule, stalled)
+        self.assertEqual(code, 0)
+        observations = [row for row in events if row["event"] == "observation"]
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["status"], "HEALTHY")
+        self.assertIs(observations[0]["committed"], False)
+
+    def test_recovery_text_distinguishes_admission_and_loss_reasons(self):
+        stats = dict(pending=2, oldest_age_ms=30, gap_count=4, last_gap="ttl",
+                     expired_count=3, capacity_count=1)
+        event = dict(event="observation", target_id="api", observation_id="id", sequence=4,
+                     status="HEALTHY", reason="http_ok", last_valid_status="HEALTHY",
+                     last_success_ms=3, freshness="FRESH", committed=False,
+                     database="DB_DEGRADED", unconfirmed=2, journal=stats)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            for accepted in (True, False):
+                report(event | dict(accepted_by_journal=accepted), False)
+            report(event | dict(event="replay", revision=9), False)
+        for label in ("已入队", "拒绝入队", "容量拒收 1", "过期 3", "配置版本 9"):
+            self.assertIn(label, output.getvalue())
+
+    def test_cancel_during_journal_write_reports_the_admission(self):
+        import asyncio
+        import threading
+        from journal import Journal
+
+        put = Journal.put
+        written, resume = threading.Event(), threading.Event()
+
+        def blocked(queue, sample, now):
+            accepted = put(queue, sample, now)
+            written.set()
+            resume.wait(2)
+            return accepted
+
+        async def schedule(targets, emit, stop):
+            task = asyncio.create_task(self.submit(emit, targets[0]))
+            self.assertTrue(await asyncio.to_thread(written.wait, 1))
+            stop.set()
+            task.cancel()
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        with patch.object(Journal, "put", blocked):
+            code, events, _ = self.run_service(schedule, lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertEqual([event.get("sequence") for event in events if event["event"] == "observation"], [1])

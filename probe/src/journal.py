@@ -3,6 +3,7 @@
 import errno
 import fcntl
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -14,6 +15,8 @@ from uuid import UUID
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SIDECARS = ("-journal", "-wal", "-shm")
+_audit = logging.getLogger("storage.audit")
+_audit.addHandler(logging.NullHandler())
 _FIELDS = {"observation_id", "probe_id", "sequence", "target_id", "service_id", "revision",
            "planned_ms", "observed_ms", "status", "reason", "http_status", "duration_ms", "stale_ms"}
 
@@ -169,19 +172,24 @@ class Journal:
     def put(self, sample, now_ms):
         row = _pack(sample, self._probe)
         sequence = row[0]
+
+        def conflict():
+            _audit.warning("observation_conflict observation_id=%s sequence=%s", row[1], sequence)
+            return JournalError("observation_conflict")
+
         with _errors():
             self._expire(now_ms)
             if sequence <= self.cursor:
                 existing = self._db.execute("SELECT seq, id, body FROM queue WHERE seq=?", (sequence,))
                 if existing.fetchone() == row:
                     return True
-                raise JournalError("observation_conflict")
+                raise conflict()
             try:
                 with self._db as db:
                     db.execute("INSERT INTO queue VALUES (?, ?, ?, ?)", (*row, now_ms))
                     db.execute("UPDATE state SET cursor=?, pending=pending+1", (sequence,))
             except sqlite3.IntegrityError:
-                raise JournalError("observation_conflict") from None
+                raise conflict() from None
             except sqlite3.OperationalError as error:
                 if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
                     raise

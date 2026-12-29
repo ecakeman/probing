@@ -90,14 +90,15 @@ def report(event, as_json):
     elif event["event"] == "activated":
         print(f"已激活 {event['probe_id']} 配置版本 {event['revision']} · {event['config_hash']}", flush=True)
     elif event["event"] == "observation":
+        admission = "已入队" if event["accepted_by_journal"] else "拒绝入队"
         print(f"{event['target_id']} #{event['sequence']} {event['status']} ({event['reason']}) "
               f"· 最近有效 {event['last_valid_status'] or '未知'} · {event['freshness']} "
               f"· 最近成功时间(ms) {event['last_success_ms']} "
               f"· MySQL {event['database']} · 本次{'已确认' if event['committed'] else '未确认'} "
-              f"· 积压 {event['unconfirmed']} "
+              f"· {admission} · 积压 {event['unconfirmed']} "
               f"· {event['observation_id']}", flush=True)
     elif event["event"] == "replay":
-        print(f"已补交 #{event['sequence']} {event['observation_id']}", flush=True)
+        print(f"已补交 #{event['sequence']} 配置版本 {event['revision']} · {event['observation_id']}", flush=True)
     elif event.get("possible_gap"):
         print(event["status"], event["reason"], "本机日志不可用，可能有数据缺口，已停止采样", flush=True)
     else:
@@ -105,6 +106,7 @@ def report(event, as_json):
     if not as_json and "journal" in event:
         info = event["journal"]
         print(f"待补交 {info['pending']} · 最久等待(ms) {info['oldest_age_ms']} "
+              f"· 容量拒收 {info['capacity_count']} · 过期 {info['expired_count']} "
               f"· 累计缺口 {info['gap_count']} · 原因 {info['last_gap'] or '无'}", flush=True)
 
 
@@ -148,6 +150,7 @@ async def watch(config, sequence, previous, store, output, journal, pool):
     wake = asyncio.Event()
     wake.set()
     failures = 0
+    reported_gaps = 0
     display = asyncio.Lock()
     # Hold at most one schedule's worth of results for immediate confirmation. The
     # durable FIFO, never this display buffer, owns all delivery attempts.
@@ -164,6 +167,17 @@ async def watch(config, sequence, previous, store, output, journal, pool):
             observation(sample, stats)
         waiting.clear()
 
+    async def admit(sample):
+        async with display:
+            accepted = await loop.run_in_executor(pool, journal.put, sample, now_ms())
+            if failures or not accepted or len(waiting) >= len(histories):
+                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                flush_waiting(stats)
+                observation(sample, stats, queued=accepted)
+            else:
+                waiting[sample["sequence"]] = sample
+            wake.set()
+
     async def emit(target, planned_ms, result):
         nonlocal sequence
         sequence += 1
@@ -174,18 +188,16 @@ async def watch(config, sequence, previous, store, output, journal, pool):
             "planned_ms": planned_ms, "stale_ms": target["stale_ms"], **result,
         }
 
-        async with display:
-            accepted = await loop.run_in_executor(pool, journal.put, sample, now_ms())
-            if failures or not accepted or len(waiting) >= len(histories):
-                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
-                flush_waiting(stats)
-                observation(sample, stats, queued=accepted)
-            else:
-                waiting[sequence] = sample
-            wake.set()
+        # Cancellation of a scheduler job must not detach a SQLite write
+        # from the local result. Finish admission without waiting for MySQL.
+        admission = asyncio.create_task(admit(sample))
+        try:
+            await asyncio.wait([admission])
+        finally:
+            await admission
 
     async def drain():
-        nonlocal failures
+        nonlocal failures, reported_gaps
         while not stop.is_set():
             await wake.wait()
             wake.clear()
@@ -207,6 +219,10 @@ async def watch(config, sequence, previous, store, output, journal, pool):
                 if row is None:
                     if not stats["pending"] and waiting:
                         flush_waiting(stats)  # Expired before delivery.
+                    if stats["gap_count"] > reported_gaps:
+                        reported_gaps = stats["gap_count"]
+                        output({"event": "recovery", "status": "DB_DEGRADED" if failures else "OK",
+                                "journal": stats})
                     continue
                 failures = 0
                 if waiting.pop(row["sequence"], None) is not None:
@@ -231,6 +247,11 @@ async def watch(config, sequence, previous, store, output, journal, pool):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if waiting:
+            # A missing reply on shutdown means unknown, even when the row
+            # eventually commits. Report its target result before exiting.
+            failures = 1
+            flush_waiting(await loop.run_in_executor(pool, journal.stats, now_ms()))
 
 
 def serve(args):
