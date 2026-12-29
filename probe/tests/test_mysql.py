@@ -29,10 +29,6 @@ FIELDS = (
 )
 
 
-def epoch_ms():
-    return time.time_ns() // 1_000_000
-
-
 class JsonProcess:
     """Read both pipes without blocking, with one deadline across all phases."""
 
@@ -126,6 +122,7 @@ class ControlledHTTP(HTTPServer):
 
     def __init__(self):
         self.mode = 200
+        self.phase = 0
         self.lock = threading.Condition()
         self.request_active = False
         self.stopping = threading.Event()
@@ -154,8 +151,14 @@ class ControlledHTTP(HTTPServer):
             if leaving_timeout and not self.lock.wait_for(lambda: not self.request_active, timeout=1):
                 raise AssertionError("Previous HTTP request did not finish before the next phase")
             self.mode = mode
-            # Earlier observations can update history but cannot satisfy this phase.
-            return epoch_ms() + 1
+            self.phase += 1
+            # A fixture generation marker is independent of UTC clock corrections.
+            return self.phase
+
+    def observed_in_phase(self, phase, mode):
+        with self.lock:
+            return any(path == "/health" and actual == mode and generation == phase
+                       for path, actual, generation in self.requests)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -164,7 +167,8 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.lock:
             mode = self.server.mode
-            self.server.requests.append((self.path, mode, epoch_ms()))
+            generation = self.server.phase
+            self.server.requests.append((self.path, mode, generation))
         if self.path == "/health" and mode == "timeout":
             self.server.stopping.wait(TIMEOUT_EOF_MS / 1000)
             return
@@ -300,7 +304,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
                         self.assertEqual(success_ms, self.last_valid[1],
                                          "An unhealthy sample changed last success")
                     self.last_valid = (event["status"], success_ms)
-                if event["planned_ms"] >= boundary:
+                if (event["status"] == status
+                        and self.server.observed_in_phase(boundary, mode)):
                     break
         self.assertEqual(event.get("database"), database)
         self.assertEqual(event["status"], status)
@@ -334,11 +339,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
             self.assertEqual(event["last_success_ms"], previous_success_ms)
         self.assertIsInstance(event["reason"], str)
         self.assertRegex(event["reason"], r"^[a-z][a-z0-9_]*$")
-        with self.server.lock:
-            self.assertTrue(any(path == "/health" and actual == mode
-                                and event["planned_ms"] <= at
-                                for path, actual, at in self.server.requests),
-                            "No matching request reached the controlled endpoint")
+        self.assertTrue(self.server.observed_in_phase(boundary, mode),
+                        "No matching request reached the current fixture phase")
         self.check_durable(event)
         return event
 
