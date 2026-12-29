@@ -95,3 +95,8 @@ async def run(targets, emit, stop, *, concurrency=4):
         for task in jobs:
             task.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+        # Cancellation can race a sink finishing a local write. Only an
+        # actual cancellation is harmless; preserve a late write failure.
+        for task in jobs:
+            if not task.cancelled():
+                task.result()

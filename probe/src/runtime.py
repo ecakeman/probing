@@ -200,6 +200,8 @@ async def watch(config, sequence, previous, store, output, journal, pool):
         nonlocal failures, reported_gaps
         while not stop.is_set():
             await wake.wait()
+            if stop.is_set():
+                return
             wake.clear()
             try:
                 row = await asyncio.to_thread(replay_one, journal, store, now_ms(), pool)
@@ -211,7 +213,10 @@ async def watch(config, sequence, previous, store, output, journal, pool):
                     flush_waiting(stats)
                     output({"event": "recovery", "status": "DB_DEGRADED", "journal": stats,
                             "retry_ms": round(backoff * 1000)})
-                await asyncio.sleep(backoff)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=backoff)
+                except TimeoutError:
+                    pass
                 wake.set()
                 continue
             async with display:
@@ -235,23 +240,26 @@ async def watch(config, sequence, previous, store, output, journal, pool):
                             "committed": True, "journal": stats})
                 wake.set()
 
-    tasks = [asyncio.create_task(drain()),
-             asyncio.create_task(scheduler.run(config["targets"], emit, stop))]
+    replay = asyncio.create_task(drain())
+    schedule = asyncio.create_task(scheduler.run(config["targets"], emit, stop))
+    tasks = (schedule, replay)
     try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop.set()
         store.close()
-        for task in tasks:
-            task.cancel()
+        # Wake idle delivery, interrupt MySQL via close(), and let both
+        # workers finish any SQLite transaction and surface its result.
+        wake.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         if waiting:
             # A missing reply on shutdown means unknown, even when the row
             # eventually commits. Report its target result before exiting.
             failures = 1
             flush_waiting(await loop.run_in_executor(pool, journal.stats, now_ms()))
+        for task in tasks:
+            if not task.cancelled():
+                task.result()
 
 
 def serve(args):

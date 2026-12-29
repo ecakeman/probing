@@ -309,3 +309,65 @@ class RuntimeTest(unittest.TestCase):
             code, events, _ = self.run_service(schedule, lambda _: None)
         self.assertEqual(code, 0)
         self.assertEqual([event.get("sequence") for event in events if event["event"] == "observation"], [1])
+
+    def test_failed_admission_during_real_scheduler_shutdown_reports_gap(self):
+        import asyncio
+        import threading
+        from journal import JournalError
+        from scheduler import run
+
+        writing, resume = threading.Event(), threading.Event()
+        jobs = []
+
+        def fail_put(*args):
+            writing.set()
+            if not resume.wait(3):
+                raise AssertionError("Scheduler did not cancel the in-flight job")
+            raise JournalError("disk_full")
+
+        async def check(target):
+            jobs.append(asyncio.current_task())
+            return dict(status="HEALTHY", reason="http_ok", http_status=200, duration_ms=1)
+
+        async def schedule(targets, emit, stop):
+            task = asyncio.create_task(run(targets, emit, stop))
+            try:
+                self.assertTrue(await asyncio.to_thread(writing.wait, 1))
+                stop.set()  # Same event as the SIGTERM handler.
+                async with asyncio.timeout(1):
+                    while not jobs[0].cancelling():
+                        await asyncio.sleep(0)
+            finally:
+                resume.set()
+                await task
+
+        with patch("journal.Journal.put", fail_put), patch("http_provider.check", check):
+            code, events, _ = self.run_service(schedule, lambda _: self.fail("Unexpected delivery"))
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+        self.assertEqual(events[-1]["reason"], "disk_full")
+        self.assertIs(events[-1]["possible_gap"], True)
+
+    def test_ack_failure_while_stopping_is_not_silenced(self):
+        import asyncio
+        import threading
+        from journal import JournalError
+
+        writing = threading.Event()
+
+        def fail_ack(*args):
+            writing.set()
+            threading.Event().wait(0.15)
+            raise JournalError("journal_io")
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            self.assertTrue(await asyncio.to_thread(writing.wait, 1))
+            stop.set()
+
+        with patch("journal.Journal.ack", fail_ack):
+            code, events, _ = self.run_service(schedule, lambda _: None)
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+        self.assertEqual(events[-1]["reason"], "journal_io")
+        self.assertIs(events[-1]["possible_gap"], True)
