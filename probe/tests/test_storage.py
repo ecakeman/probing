@@ -174,11 +174,12 @@ class StorageTest(unittest.TestCase):
 
         from journal import Journal
         with tempfile.TemporaryDirectory() as root:
-            queue = Journal(path=root + "/journal.db", max_bytes=65536, ttl_ms=60000, probe_id=self.probe)
             with ThreadPoolExecutor(max_workers=1) as pool:
+                queue = pool.submit(Journal, path=root + "/journal.db", max_bytes=65536,
+                                    ttl_ms=60000, probe_id=self.probe).result()
                 with patch("scheduler.run", replay_scheduler):
                     asyncio.run(runtime.watch(config, 1, previous, self.store, output.append, queue, pool))
-            queue.close()
+                pool.submit(queue.close).result()
         self.assertEqual([event["reason"] for event in output if event["event"] == "observation"], list(reasons))
         self.assertEqual([event["last_valid_status"] for event in output if event["event"] == "observation"], ["HEALTHY"] * 2)
         self.assertEqual([event["last_success_ms"] for event in output if event["event"] == "observation"],
