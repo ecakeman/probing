@@ -106,6 +106,24 @@ class RuntimeTest(unittest.TestCase):
                 watch.assert_not_called()
         self.args.init_db = True
 
+    def test_startup_blocked_conflict_stops_before_activation_or_http(self):
+        from journal import JournalError
+
+        self.save()
+        with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
+              patch("journal.Journal") as journal_class, patch("storage.Store") as store_class,
+              patch("runtime.watch") as watch, patch("sys.stdout", new_callable=io.StringIO) as output):
+            journal_class.return_value.blocked_info.return_value = {"sequence": 4,
+                                                                       "observation_id": "blocked-id",
+                                                                       "reason": "observation_conflict"}
+            self.assertEqual(serve(self.args), 1)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["status"], event["reason"], event["possible_gap"]),
+                         ("JOURNAL_ERROR", "blocked_observation_conflict", True))
+        store_class.return_value.initialize.assert_not_called()
+        store_class.return_value.activate.assert_not_called()
+        watch.assert_not_called()
+
     def test_replay_cannot_overwrite_a_newer_health_result(self):
         history = History({"last_valid_sequence": 8, "last_valid_status": "UNHEALTHY",
                            "last_valid_ms": 800, "last_success_sequence": 5, "last_success_ms": 500})
