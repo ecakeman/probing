@@ -144,6 +144,11 @@ class Journal:
                     db.execute("""CREATE TABLE queue (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
                                   body TEXT NOT NULL, enqueued INTEGER NOT NULL) STRICT""")
                     db.execute("CREATE INDEX expiry ON queue(enqueued)")
+                    db.execute("""CREATE TABLE blocked (seq INTEGER PRIMARY KEY, id TEXT NOT NULL,
+                                  body TEXT NOT NULL, reason TEXT NOT NULL) STRICT""")
+                else:
+                    db.execute("""CREATE TABLE IF NOT EXISTS blocked (seq INTEGER PRIMARY KEY, id TEXT NOT NULL,
+                                  body TEXT NOT NULL, reason TEXT NOT NULL) STRICT""")
                 if db.execute("SELECT probe FROM state LIMIT 2").fetchall() != [(probe_id,)]:
                     raise JournalError("probe_mismatch")
             self._resources = resources.pop_all()
@@ -161,7 +166,8 @@ class Journal:
         while True:
             with self._db as db:
                 count = db.execute("""DELETE FROM queue WHERE seq IN (
-                    SELECT seq FROM queue WHERE enqueued <= ? AND seq != ? ORDER BY enqueued LIMIT ?
+                    SELECT seq FROM queue WHERE enqueued <= ? AND seq != ?
+                      AND seq NOT IN (SELECT seq FROM blocked) ORDER BY enqueued LIMIT ?
                 )""", (now_ms - self._ttl, self._inflight, batch)).rowcount
                 if count:
                     db.execute("""UPDATE state SET pending=pending-?, expired=expired+?, last_gap='ttl'""",
@@ -219,8 +225,22 @@ class Journal:
             raise JournalError("journal_busy")
         sample = self.peek(now_ms)
         if sample is not None:
+            with _errors():
+                blocked = self._db.execute("SELECT reason FROM blocked WHERE seq=? AND id=?",
+                                           (sample["sequence"], sample["observation_id"])).fetchone()
+            if blocked is not None:
+                raise JournalError("blocked_" + blocked[0])
             self._inflight = sample["sequence"]
         return sample
+
+    def block(self, sample, reason="observation_conflict"):
+        """Persist a terminal conflict so TTL/restart cannot bypass its head."""
+        row = _pack(sample, self._probe)
+        with _errors(), self._db as db:
+            head = db.execute("SELECT seq, id, body FROM queue ORDER BY seq LIMIT 1").fetchone()
+            if head != row:
+                raise JournalError("block_mismatch")
+            db.execute("INSERT OR IGNORE INTO blocked VALUES (?, ?, ?, ?)", (*row, reason))
 
     def release(self):
         self._inflight = 0
@@ -241,9 +261,13 @@ class Journal:
             pending, capacity, expired, reason = self._db.execute(
                 "SELECT pending, capacity, expired, last_gap FROM state").fetchone()
             oldest = self._db.execute("SELECT min(enqueued) FROM queue").fetchone()[0]
+            blocked = self._db.execute("SELECT seq, id, reason FROM blocked ORDER BY seq LIMIT 1").fetchone()
             return {"pending": pending, "gap_count": capacity + expired, "last_gap": reason,
                     "capacity_count": capacity, "expired_count": expired,
-                    "oldest_age_ms": max(0, now_ms - oldest) if oldest is not None else 0}
+                    "oldest_age_ms": max(0, now_ms - oldest) if oldest is not None else 0,
+                    "blocked": blocked is not None,
+                    "blocked_sequence": blocked[0] if blocked else None,
+                    "blocked_reason": blocked[2] if blocked else None}
 
     def close(self):
         with _errors():

@@ -210,15 +210,19 @@ class ReplayTest(unittest.TestCase):
                     runtime.replay_one(queue, self.store, NOW + 50_000)
             self.assertEqual(error.exception.code, "observation_conflict")
             self.assertIn(conflicting["observation_id"], audit.output[0])
-            # The head has now crossed TTL while the tail is still within TTL.
+            # The head has now crossed TTL while the tail is still within TTL;
+            # the persisted conflict must prevent ordinary expiry or bypass.
             stats = queue.stats(NOW + 101_000)
-            self.assertEqual(stats["expired_count"], 1)
-            self.assertEqual(stats["gap_count"], 1)
+            self.assertEqual(stats["expired_count"], 0)
+            self.assertEqual(stats["gap_count"], 0)
+            self.assertEqual(queue.peek(NOW + 101_000), conflicting)
 
-        # Reopening proves the expired conflicting envelope is gone, while the
-        # newer tail remains the durable head and can be confirmed normally.
+        # Reopening proves the conflicting envelope remains the durable head;
+        # the newer tail cannot enter MySQL until manual conflict clearing.
         with closing(journal.Journal(**self.local)) as queue:
-            self.assertEqual(queue.peek(NOW + 101_000), tail)
-            self.assertEqual(runtime.replay_one(queue, self.store, NOW + 101_000), tail)
-            self.assertEqual(queue.stats(NOW + 101_000)["pending"], 0)
-        self.assert_rows(head, tail)
+            self.assertEqual(queue.peek(NOW + 101_000), conflicting)
+            with self.assertRaises(journal.JournalError) as blocked:
+                runtime.replay_one(queue, self.store, NOW + 101_000)
+            self.assertEqual(blocked.exception.code, "blocked_observation_conflict")
+            self.assertEqual(queue.stats(NOW + 101_000)["pending"], 2)
+        self.assert_rows(head)

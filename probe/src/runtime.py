@@ -69,6 +69,8 @@ def bindings(policy_path, candidate_path, local_path):
 
 def replay_one(journal, store, now_ms, pool=None):
     """A failed or ambiguous MySQL commit must leave the original envelope intact."""
+    import storage
+
     def local(operation, *args):
         if pool is None:  # Caller owns the SQLite connection.
             return operation(*args)
@@ -77,7 +79,13 @@ def replay_one(journal, store, now_ms, pool=None):
     sample = local(journal.claim, now_ms)
     if sample is not None:
         try:
-            store.append(sample)
+            try:
+                store.append(sample)
+            except storage.Conflict:
+                # A conflict is terminal evidence. Persist the exact head before
+                # releasing it so TTL, restart, or a new revision cannot bypass it.
+                local(journal.block, sample, "observation_conflict")
+                raise
             local(journal.ack, sample)
         finally:
             local(journal.release)
