@@ -4,6 +4,7 @@ import json
 import os
 import selectors
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 import capabilities
 
@@ -545,3 +547,59 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.check_durable(online, count=1)
         self.check_durable(offline, count=1)
         self.assertLess(time.monotonic(), self.deadline)
+
+    def test_legacy_full_journal_refuses_startup_without_mutation_or_probe(self):
+        """A full pre-block-table journal is preserved and refused before activation/HTTP."""
+        probe_id = "old-full-" + uuid4().hex[:12]
+        path = self.root / "legacy-full.db"
+        db = sqlite3.connect(path)
+        db.execute("PRAGMA page_size=4096")
+        db.execute("PRAGMA max_page_count=16")
+        db.execute("CREATE TABLE state (probe TEXT, cursor INTEGER, pending INTEGER, capacity INTEGER, expired INTEGER, last_gap TEXT) STRICT")
+        db.execute("INSERT INTO state VALUES (?,0,0,0,0,NULL)", (probe_id,))
+        db.execute("CREATE TABLE queue (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL, enqueued INTEGER NOT NULL) STRICT")
+        db.execute("CREATE INDEX expiry ON queue(enqueued)")
+        seq = 0
+        while True:
+            seq += 1
+            identity = str(uuid4())
+            body = json.dumps({"target_id": "health-1", "service_id": "api", "revision": 7,
+                               "planned_ms": 1000 + seq, "observed_ms": 1001 + seq,
+                               "status": "HEALTHY", "reason": "http_ok", "http_status": 200,
+                               "duration_ms": 1, "stale_ms": 3000}, sort_keys=True, separators=(",", ":"))
+            try:
+                with db:
+                    db.execute("INSERT INTO queue VALUES (?, ?, ?, 0)", (seq, identity, body))
+                    db.execute("UPDATE state SET cursor=?, pending=pending+1", (seq,))
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+                    raise
+                seq -= 1
+                break
+        self.assertEqual(db.execute("PRAGMA page_count").fetchone()[0], 16)
+        db.close()
+        path.chmod(0o600)
+        before = path.read_bytes()
+        info = path.stat()
+        with self.server.lock:
+            request_count = len(self.server.requests)
+        self.local.write_text(json.dumps({
+            "schema_version": 1, "probe_id": probe_id,
+            "journal": {"path": str(path), "max_bytes": 65536, "ttl_ms": 1},
+            "mysql": {"unix_socket": str(self.link), "user": "probing", "database": "probing"},
+            "targets": [{"target_id": "health-1", "service_id": "api",
+                           "port": self.server.server_port, "path": "/health",
+                           "healthy_code": 200, "stale_ms": 3000}],
+        }), encoding="utf-8")
+        proc = self.start()
+        failure = proc.next_event(time.monotonic() + 2)
+        self.assertEqual((failure.get("event"), failure.get("status"), failure.get("possible_gap")),
+                         ("recovery", "JOURNAL_ERROR", True))
+        self.assertEqual(failure.get("reason"), "disk_full")
+        proc.finish(1)
+        self.assertFalse(any(event.get("event") == "activated" for event in proc.history))
+        with self.server.lock:
+            self.assertEqual(len(self.server.requests), request_count)
+        self.assertEqual(path.read_bytes(), before)
+        after = path.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (info.st_size, info.st_mtime_ns))

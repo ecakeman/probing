@@ -81,7 +81,8 @@ def replay_one(journal, store, now_ms, pool=None):
         retain_head = False
         try:
             try:
-                store.append(sample)
+                if not local(lambda: journal.needs_verification) or not store.verify(sample):
+                    store.append(sample)
             except storage.Conflict:
                 # A conflict is terminal evidence. Persist the exact head before
                 # releasing it so TTL, restart, or a new revision cannot bypass it.
@@ -316,6 +317,9 @@ def serve(args):
                     blocked = pool.submit(journal.blocked_info).result()
                     if blocked is not None:
                         raise JournalError("blocked_" + blocked["reason"])
+                    if pool.submit(journal.recovery_pending).result():
+                        # Reconcile the original delivery before activating a new revision.
+                        replay_one(journal, store, now_ms(), pool)
                     if args.init_db:
                         store.initialize()
                     sequence = store.activate(probe, config["revision"], digest, config)

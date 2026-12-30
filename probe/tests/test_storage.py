@@ -174,15 +174,28 @@ class StorageTest(unittest.TestCase):
                     "duration_ms": 0, "observed_ms": observed,
                 })
                 deadline = time.monotonic() + 2
+                delivered = None
                 while time.monotonic() < deadline:
-                    self.cursor.execute("SELECT observation_id FROM observations WHERE probe_id=%s AND `sequence`=%s",
-                                        (self.probe, 2 + index))
+                    delivered = next((event for event in output
+                                      if event.get("event") == "observation"
+                                      and event.get("sequence") == 2 + index), None)
                     pending = await asyncio.wrap_future(pool_holder[0].submit(queue_holder[0].stats, observed))
-                    if self.cursor.fetchone() and pending["pending"] == 0:
+                    if delivered is not None and pending["pending"] == 0:
                         break
                     await asyncio.sleep(0.01)
                 else:
                     self.fail("SKIPPED sample was not independently committed and ACKed before scheduler return")
+                self.assertIs(delivered["committed"], True)
+                fields = ("observation_id", "probe_id", "sequence", "target_id", "service_id",
+                          "revision", "planned_ms", "observed_ms", "status", "reason",
+                          "http_status", "duration_ms", "stale_ms")
+                columns = ", ".join(f"`{field}`" for field in fields)
+                expected = tuple(delivered[field] for field in fields)
+                for clause, params in (("observation_id=%s", (delivered["observation_id"],)),
+                                       ("probe_id=%s AND `sequence`=%s",
+                                        (self.probe, delivered["sequence"]))):
+                    self.cursor.execute(f"SELECT {columns} FROM observations WHERE {clause}", params)
+                    self.assertEqual(self.cursor.fetchall(), [dict(zip(fields, expected))])
 
         from journal import Journal
         with tempfile.TemporaryDirectory() as root:
@@ -218,6 +231,76 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(target["last_valid_ms"], healthy["observed_ms"])
         self.assertEqual(target["last_success_ms"], healthy["observed_ms"])
         self.assertEqual(state["last_success_ms"], healthy["observed_ms"])
+
+    def test_runtime_ack_failure_leaves_original_skip_for_restart_idempotency(self):
+        from journal import Journal, JournalError
+
+        config = {"probe_id": self.probe, "revision": 1, "targets": [{
+            "target_id": "Api", "service_id": "Site", "stale_ms": 10_000,
+            "budget": {"interval_ms": 1000},
+        }]}
+        self.store.activate(self.probe, 1, "one", config)
+        healthy = self.sample(1)
+        self.store.append(healthy)
+        output = []
+        now = time.time_ns() // 1_000_000
+        queued = {"status": "SKIPPED", "reason": "target_busy", "http_status": None,
+                  "duration_ms": 0, "observed_ms": now}
+        with tempfile.TemporaryDirectory() as root:
+            options = dict(path=root + "/journal.db", max_bytes=65536, ttl_ms=60000, probe_id=self.probe)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                queue = pool.submit(Journal, **options).result()
+                original_ack = queue.ack
+                failed = [False]
+                def fail_first_ack(sample):
+                    if not failed[0]:
+                        failed[0] = True
+                        raise JournalError("journal_io")
+                    return original_ack(sample)
+                queue.ack = fail_first_ack
+
+                async def one_tick(targets, emit, stop):
+                    await emit(targets[0], now - 10, queued)
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and not failed[0]:
+                        await asyncio.sleep(0.005)
+                    stop.set()
+
+                with patch("scheduler.run", one_tick):
+                    with self.assertRaises(JournalError):
+                        asyncio.run(runtime.watch(config, 1, self.store.history(self.probe, 1),
+                                                  self.store, output.append, queue, pool))
+                stats = pool.submit(queue.stats, now).result()
+                self.assertEqual(stats["pending"], 1)
+                event = next(item for item in output if item.get("event") == "observation")
+                self.assertIs(event["committed"], False)
+                exact = {key: event[key] for key in ("observation_id", "probe_id", "sequence",
+                        "target_id", "service_id", "revision", "planned_ms", "observed_ms",
+                        "status", "reason", "http_status", "duration_ms", "stale_ms")}
+                self.assertEqual(pool.submit(queue.peek, now).result(), exact)
+                pool.submit(queue.close).result()
+
+            restarted = Journal(**options)
+            resumed_store = storage.Store(**self.options)
+            try:
+                self.assertEqual(runtime.replay_one(restarted, resumed_store, now), exact)
+                self.assertIsNone(runtime.replay_one(restarted, resumed_store, now))
+                self.assertEqual(restarted.stats(now)["pending"], 0)
+                for clause, params in (("observation_id=%s", (exact["observation_id"],)),
+                                       ("probe_id=%s AND `sequence`=%s",
+                                        (self.probe, exact["sequence"]))):
+                    fields = ", ".join(f"`{name}`" for name in exact)
+                    self.cursor.execute(f"SELECT {fields} FROM observations WHERE {clause}", params)
+                    self.assertEqual(self.cursor.fetchall(), [exact])
+                self.assertEqual(resumed_store.activate(self.probe, 1, "one", config), exact["sequence"])
+                self.assertEqual(exact["sequence"] + 1, restarted.cursor + 1)
+                state = self.state()["target_status"]["Api"]
+                self.assertEqual(state["last_reason"], "target_busy")
+                self.assertEqual(state["last_valid_status"], "HEALTHY")
+                self.assertEqual(state["last_success_ms"], healthy["observed_ms"])
+            finally:
+                restarted.close()
+                resumed_store.close()
 
     def test_foreground_service_audits_id_and_sequence_on_collision(self):
         # Real MySQL conflict, captured at the CLI stream without installing a test logger.

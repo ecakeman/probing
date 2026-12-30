@@ -77,6 +77,13 @@ class ReplayTest(unittest.TestCase):
         self.cursor.execute("SELECT * FROM observations WHERE probe_id = %s ORDER BY `sequence`",
                             (self.probe,))
         self.assertEqual(list(self.cursor.fetchall()), list(samples))
+        for sample in samples:
+            for clause, params in (("observation_id=%s", (sample["observation_id"],)),
+                                   ("probe_id=%s AND sequence_column=%s",
+                                    (sample["probe_id"], sample["sequence"]))):
+                clause = clause.replace("sequence_column", chr(96) + "sequence" + chr(96))
+                self.cursor.execute("SELECT * FROM observations WHERE " + clause, params)
+                self.assertEqual(self.cursor.fetchall(), [sample])
         self.cursor.execute("SELECT observation_count, last_sequence FROM probe_status WHERE probe_id = %s",
                             (self.probe,))
         self.assertEqual(self.cursor.fetchone(), {"observation_count": len(samples),
@@ -110,6 +117,14 @@ class ReplayTest(unittest.TestCase):
             self.assert_queue(queue, 0, None, 1)
             self.assertIsNone(runtime.replay_one(queue, self.store, NOW))
         self.assert_rows(sample)
+        with closing(journal.Journal(**self.local)) as queue:
+            sequence = max(queue.cursor, self.store.activate(self.probe, 1, "first", {})) + 1
+            self.assertEqual(sequence, 2)
+            following = self.sample(sequence)
+            self.assertTrue(queue.put(following, NOW + 1))
+            self.assertEqual(runtime.replay_one(queue, self.store, NOW + 1), following)
+            self.assert_queue(queue, 0, None, 2)
+        self.assert_rows(sample, following)
 
     def test_local_ack_failure_survives_restart_after_confirmed_commit(self):
         sample = self.sample(1)
@@ -190,6 +205,65 @@ class ReplayTest(unittest.TestCase):
             self.assert_queue(queue, 2, conflict, 2)
         self.assert_rows(committed)
 
+    def test_real_replay_conflict_survives_rollback_and_close_failures_for_both_keys(self):
+        original = self.sample(1)
+        self.store.append(original)
+        mutations = (
+            ("observation_id", {"reason": "changed"}, "rollback"),
+            ("observation_id", {"reason": "changed"}, "exit"),
+            ("probe_sequence", {"observation_id": str(uuid4()), "status": "UNHEALTHY",
+                                   "reason": "http_status", "http_status": 503}, "close"),
+        )
+        for label, changes, failure in mutations:
+            with self.subTest(key=label, failure=failure):
+                conflicting = original | changes
+                queue_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="conflict-cleanup-")))
+                options = dict(path=str(queue_root / "journal.db"), probe_id=self.probe,
+                               max_bytes=1 << 20, ttl_ms=1000)
+                queue = self.enterContext(closing(journal.Journal(**options)))
+                self.assertTrue(queue.put(conflicting, NOW))
+                tail = self.sample(2)
+                self.assertTrue(queue.put(tail, NOW + 1))
+
+                rollback = pymysql.connections.Connection.rollback
+                close = pymysql.connections.Connection.close
+                if failure == "rollback":
+                    def fail_rollback(connection):
+                        raise pymysql.OperationalError(2013, "injected rollback disconnect")
+                    patcher = patch.object(pymysql.connections.Connection, "rollback", fail_rollback)
+                elif failure == "exit":
+                    from contextlib import contextmanager
+                    connected = self.store._connected
+                    @contextmanager
+                    def fail_exit():
+                        with connected() as stream:
+                            try:
+                                yield stream
+                            finally:
+                                raise OSError("injected connection exit failure")
+                    patcher = patch.object(self.store, "_connected", fail_exit)
+                else:
+                    def close_then_fail(connection):
+                        close(connection)
+                        raise pymysql.OperationalError(2013, "injected close disconnect")
+                    patcher = patch.object(pymysql.connections.Connection, "close", close_then_fail)
+                with patcher:
+                    with self.assertRaises(storage.Conflict) as conflict:
+                        runtime.replay_one(queue, self.store, NOW)
+                self.assertEqual(conflict.exception.code, "observation_conflict")
+                info = queue.blocked_info()
+                self.assertEqual((info["sequence"], info["observation_id"]),
+                                 (conflicting["sequence"], conflicting["observation_id"]))
+                self.assertEqual(queue.stats(NOW + 5000)["expired_count"], 0)
+                self.assert_rows(original)
+                queue.close()
+                with closing(journal.Journal(**options)) as cold:
+                    with self.assertRaisesRegex(journal.JournalError, "blocked_observation_conflict"):
+                        runtime.replay_one(cold, self.store, NOW + 5000)
+                    self.assertEqual(cold.peek(NOW + 5000), conflicting)
+                    self.assertEqual(cold.cursor, 2)
+                self.assert_rows(original)
+
     def test_conflict_blocks_head_across_ttl_and_restart(self):
         """A terminal conflict remains the durable head beyond TTL/restart."""
         head = self.sample(1)
@@ -226,3 +300,47 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(blocked.exception.code, "blocked_observation_conflict")
             self.assertEqual(queue.stats(NOW + 101_000)["pending"], 2)
         self.assert_rows(head)
+
+    def test_commit_before_local_ack_is_controlled_and_exact_across_restart(self):
+        first = self.sample(1)
+        with closing(journal.Journal(**self.local)) as queue:
+            queue.put(first, NOW)
+            def stop_before_ack(actual):
+                self.assertEqual(actual, first)
+                self.assert_rows(first)
+                self.assert_queue(queue, 1, first, 1)
+                raise journal.JournalError("journal_io")
+            with patch.object(queue, "ack", side_effect=stop_before_ack) as ack:
+                with self.assertRaises(journal.JournalError):
+                    runtime.replay_one(queue, self.store, NOW)
+                ack.assert_called_once_with(first)
+        with closing(journal.Journal(**self.local)) as queue:
+            self.assert_queue(queue, 1, first, 1)
+            with patch.object(self.store, "append", side_effect=AssertionError("same row must only ACK")):
+                self.assertEqual(runtime.replay_one(queue, self.store, NOW + 120000), first)
+            self.assert_queue(queue, 0, None, 1)
+            self.assertEqual(self.store.activate(self.probe, 2, "second", {}), 1)
+            second = self.sample(max(queue.cursor, 1) + 1, revision=2)
+            self.assertTrue(queue.put(second, NOW + 120000))
+            self.assertEqual(runtime.replay_one(queue, self.store, NOW + 120000), second)
+            self.assert_queue(queue, 0, None, 2)
+        self.assert_rows(first, second)
+
+    def test_cold_inflight_absent_retries_original_and_unknown_outage_preserves_it(self):
+        first, tail = self.sample(1), self.sample(2)
+        with closing(journal.Journal(**self.local)) as queue:
+            queue.put(first, NOW)
+            queue.put(tail, NOW + 1)
+            self.assertEqual(queue.claim(NOW), first)
+        with closing(journal.Journal(**self.local)) as queue:
+            self.link.unlink()
+            with self.assertRaises(storage.Unavailable):
+                runtime.replay_one(queue, self.store, NOW + 120000)
+            self.assert_queue(queue, 2, first, 2)
+        self.link.symlink_to(os.environ["PROBING_TEST_SOCKET"])
+        with closing(journal.Journal(**self.local)) as queue:
+            with patch.object(self.store, "append", wraps=self.store.append) as append:
+                self.assertEqual(runtime.replay_one(queue, self.store, NOW + 120000), first)
+                append.assert_called_once_with(first)
+            self.assertEqual(queue.cursor + 1, 3)
+        self.assert_rows(first)

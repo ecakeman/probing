@@ -262,6 +262,7 @@ class RuntimeTest(unittest.TestCase):
             store.return_value.activate.return_value = 0
             store.return_value.history.return_value = {}
             store.return_value.append.side_effect = append
+            store.return_value.verify.side_effect = storage.Unavailable()
             if identity:
                 with patch("runtime.uuid.uuid4", return_value=identity):
                     result = serve(self.args)
@@ -274,7 +275,7 @@ class RuntimeTest(unittest.TestCase):
         await emit(target, 1000, dict(status="HEALTHY", reason="http_ok", http_status=200,
                                       duration_ms=1, observed_ms=1001))
 
-    def test_expiry_during_backoff_reports_gap_before_another_tick(self):
+    def test_indeterminate_delivery_during_backoff_stays_protected_past_ttl(self):
         import asyncio
         import storage
 
@@ -298,8 +299,8 @@ class RuntimeTest(unittest.TestCase):
         with patch("runtime.now_ms", now):
             code, events, _ = self.run_service(schedule, unavailable, ttl_ms=100)
         self.assertEqual(code, 0)
-        self.assertEqual(events[-1]["journal"]["expired_count"], 1)
-        self.assertEqual(events[-1]["journal"]["pending"], 0)
+        self.assertEqual(events[-1]["journal"]["expired_count"], 0)
+        self.assertEqual(events[-1]["journal"]["pending"], 1)
         self.assertEqual(events[-1]["status"], "DB_DEGRADED")
 
     def test_journal_collision_audited_at_cli_without_payload(self):
@@ -441,3 +442,67 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
         self.assertEqual(events[-1]["reason"], "journal_io")
         self.assertIs(events[-1]["possible_gap"], True)
+
+    def test_cold_accounting_failure_stops_new_revision_before_activation(self):
+        import sqlite3
+        from journal import Journal, JournalError
+        from test_journal import sample
+        from runtime import replay_one
+        from unittest.mock import Mock
+
+        for fault in ("insert", "commit", "file_sync", "directory_sync"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
+                options = dict(path=str(Path(root) / "queue.db"), max_bytes=65536,
+                               ttl_ms=1, probe_id="runtime-test")
+                q = Journal(**options)
+                first = sample(1, probe_id="runtime-test")
+                second = sample(2, probe_id="runtime-test")
+                q.put(first, 0)
+                q.put(second, 0)
+                q.claim(0)
+                q.release()
+                if fault == "insert":
+                    q._db.execute("CREATE TEMP TRIGGER deny_block BEFORE INSERT ON blocked BEGIN SELECT RAISE(FAIL, 'insert'); END")
+                inserted = [False]
+                def deny_commit(action, arg1, arg2, database, source):
+                    if action == sqlite3.SQLITE_INSERT and arg1 == "blocked":
+                        inserted[0] = True
+                    if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT" and inserted[0]:
+                        inserted[0] = False
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+                if fault == "commit":
+                    q._db.set_authorizer(deny_commit)
+                sync = "journal.os.fsync" if fault == "file_sync" else "journal.Journal._sync_directory"
+                from contextlib import nullcontext
+                injected = patch(sync, side_effect=OSError("sync")) if "sync" in fault else nullcontext()
+                store = Mock()
+                store.verify.side_effect = storage.Conflict("observation_conflict")
+                with injected, self.assertRaises(JournalError):
+                    replay_one(q, store, 0)
+                q._db.set_authorizer(None)
+                q.close()
+                self.local["journal"] = options.copy()
+                del self.local["journal"]["probe_id"]
+                self.candidate["revision"] = 5
+                self.save()
+                with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
+                      patch("storage.Store") as store_class, patch("runtime.watch") as watch,
+                      patch("sys.stdout", new_callable=io.StringIO) as output):
+                    self.assertEqual(serve(self.args), 1)
+                event = json.loads(output.getvalue())
+                self.assertEqual(event["status"], "JOURNAL_ERROR")
+                self.assertIs(event["possible_gap"], True)
+                store_class.return_value.activate.assert_not_called()
+                store_class.return_value.initialize.assert_not_called()
+                store_class.return_value.verify.assert_not_called()
+                watch.assert_not_called()
+                q = Journal(**options)
+                try:
+                    with self.assertRaises(JournalError):
+                        q.peek(10000)
+                    self.assertEqual(q._db.execute("SELECT seq,id FROM queue ORDER BY seq").fetchall(),
+                                     [(1, first["observation_id"]), (2, second["observation_id"])])
+                    self.assertEqual(q.cursor, 2)
+                finally:
+                    q.close()
