@@ -446,7 +446,7 @@ class RuntimeTest(unittest.TestCase):
     def test_cold_accounting_failure_stops_new_revision_before_activation(self):
         import sqlite3
         from journal import Journal, JournalError
-        from test_journal import sample
+        from uuid import uuid4
         from runtime import replay_one
         from unittest.mock import Mock
 
@@ -455,8 +455,11 @@ class RuntimeTest(unittest.TestCase):
                 options = dict(path=str(Path(root) / "queue.db"), max_bytes=65536,
                                ttl_ms=1, probe_id="runtime-test")
                 q = Journal(**options)
-                first = sample(1, probe_id="runtime-test")
-                second = sample(2, probe_id="runtime-test")
+                first = dict(observation_id=str(uuid4()), probe_id="runtime-test", sequence=1,
+                             target_id="api", service_id="billing", revision=4, planned_ms=0,
+                             observed_ms=1, status="HEALTHY", reason="http_ok", http_status=200,
+                             duration_ms=1, stale_ms=2000)
+                second = first | dict(sequence=2, observation_id=str(uuid4()))
                 q.put(first, 0)
                 q.put(second, 0)
                 q.claim(0)
