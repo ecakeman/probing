@@ -299,9 +299,10 @@ class Journal:
             head = self._db.execute("SELECT seq,id,body FROM queue ORDER BY seq LIMIT 1").fetchone()
             if delivery[0] is not None and delivery[:3] != head:
                 raise JournalError("blocked_evidence_mismatch")
-            if value is None and not table and delivery[4] in (None, "inflight"):
+            phase = delivery[4]
+            if value is None and not table and phase in (None, "inflight"):
                 return None
-            if value is None or len(table) != 1 or delivery[4] != "complete":
+            if value is None or len(table) != 1 or phase != "complete":
                 raise JournalError("blocked_evidence_incomplete")
             expected = {"format": 3, "sequence": delivery[0], "observation_id": delivery[1],
                         "body": delivery[2], "attempt": delivery[3], "reason": table[0][3]}
@@ -322,23 +323,31 @@ class Journal:
             if info != {"sequence": row[0], "observation_id": row[1], "reason": reason}:
                 raise JournalError("blocked_evidence_mismatch")
             return
-        # Commit intent before the conflict INSERT; neither a failed INSERT nor
-        # a failed COMMIT can turn this known conflict into ordinary retry.
+        # Persist a conflict intent before writing either independent evidence.
+        # If a later SQLite transaction, sidecar write, or directory sync fails,
+        # the intent phase itself keeps cold restart from treating this known
+        # conflict as an ordinary unknown acknowledgement.
+        with _errors(), self._db as db:
+            current = db.execute("SELECT seq,id,body,attempt,phase FROM delivery").fetchone()
+            if current[0] is None:
+                attempt = str(uuid4())
+                db.execute("""UPDATE delivery SET seq=?,id=?,body=?,attempt=?,phase='conflict_pending',
+                              reserve='' WHERE slot=1""", (*row, attempt))
+            elif current[:3] != row or current[4] not in ("inflight", "conflict_pending", "conflict"):
+                raise JournalError("blocked_evidence_incomplete")
+            else:
+                attempt = current[3]
+                if current[4] == "inflight":
+                    db.execute("UPDATE delivery SET phase='conflict_pending' WHERE slot=1")
+        # Keep the phase transition separate so a failed conflict-row commit
+        # cannot roll the durable intent back to ordinary inflight state.
+        # The pending phase is already a durable fail-closed record.
         intent_error = None
         try:
             with _errors(), self._db as db:
-                current = db.execute("SELECT seq,id,body,attempt,phase FROM delivery").fetchone()
-                if current[0] is None:
-                    db.execute("""UPDATE delivery SET seq=?,id=?,body=?,attempt=?,phase='inflight',
-                                  reserve='' WHERE slot=1""", (*row, str(uuid4())))
-                elif current[:3] != row or current[4] != "inflight":
-                    raise JournalError("blocked_evidence_incomplete")
                 db.execute("UPDATE delivery SET phase='conflict' WHERE slot=1")
         except JournalError as error:
-            # Preserve independent evidence even if recording intent itself failed.
             intent_error = error
-        with _errors():
-            attempt = self._db.execute("SELECT attempt FROM delivery").fetchone()[0]
         payload = json.dumps({"format": 3, "sequence": row[0], "observation_id": row[1],
                               "reason": reason, "body": row[2], "attempt": attempt},
                              sort_keys=True, separators=(",", ":"))

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from config import Rejected
+import journal
 from runtime import History, bindings, report, serve
 import storage
 
@@ -450,7 +451,8 @@ class RuntimeTest(unittest.TestCase):
         from runtime import replay_one
         from unittest.mock import Mock
 
-        for fault in ("insert", "commit", "file_sync", "directory_sync"):
+        for fault in ("insert", "commit", "file_sync", "directory_sync",
+                      "combined_intent_marker"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
                 options = dict(path=str(Path(root) / "queue.db"), max_bytes=65536,
                                ttl_ms=1, probe_id="runtime-test")
@@ -466,6 +468,9 @@ class RuntimeTest(unittest.TestCase):
                 q.release()
                 if fault == "insert":
                     q._db.execute("CREATE TEMP TRIGGER deny_block BEFORE INSERT ON blocked BEGIN SELECT RAISE(FAIL, 'insert'); END")
+                if fault == "combined_intent_marker":
+                    q._db.execute("""CREATE TEMP TRIGGER deny_conflict_intent BEFORE UPDATE OF phase ON delivery
+                                    WHEN new.phase='conflict' BEGIN SELECT RAISE(FAIL, 'intent'); END""")
                 inserted = [False]
                 def deny_commit(action, arg1, arg2, database, source):
                     if action == sqlite3.SQLITE_INSERT and arg1 == "blocked":
@@ -478,7 +483,16 @@ class RuntimeTest(unittest.TestCase):
                     q._db.set_authorizer(deny_commit)
                 sync = "journal.os.fsync" if fault == "file_sync" else "journal.Journal._sync_directory"
                 from contextlib import nullcontext
-                injected = patch(sync, side_effect=OSError("sync")) if "sync" in fault else nullcontext()
+                if fault == "combined_intent_marker":
+                    marker = Path(options["path"] + "-blocked")
+                    real_open = journal.os.open
+                    def fail_marker(path, flags, mode=0o777):
+                        if Path(path) == marker:
+                            raise OSError("marker")
+                        return real_open(path, flags, mode)
+                    injected = patch("journal.os.open", side_effect=fail_marker)
+                else:
+                    injected = patch(sync, side_effect=OSError("sync")) if "sync" in fault else nullcontext()
                 store = Mock()
                 store.verify.side_effect = storage.Conflict("observation_conflict")
                 with injected, self.assertRaises(JournalError):

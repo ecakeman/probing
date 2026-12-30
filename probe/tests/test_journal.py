@@ -488,6 +488,39 @@ finally:
         with self.assertRaises(journal.JournalError):
             q.claim(10000)
 
+    def test_combined_conflict_intent_and_marker_failure_fails_closed(self):
+        q = self.open()
+        first, second = sample(1), sample(2, status="UNAVAILABLE", http_status=None,
+                                  reason="timeout")
+        q.put(first, 0)
+        q.put(second, 1)
+        self.assertEqual(q.claim(2), first)
+        queue_before = q._db.execute("SELECT seq,id,body FROM queue ORDER BY seq").fetchall()
+        q._db.execute("""CREATE TEMP TRIGGER deny_intent BEFORE UPDATE OF phase ON delivery
+                        WHEN new.phase='conflict' BEGIN SELECT RAISE(FAIL, 'intent'); END""")
+        marker = Path(str(self.path) + "-blocked")
+        real_open = journal.os.open
+        def fail_marker(path, flags, mode=0o777):
+            if Path(path) == marker:
+                raise OSError("inject marker failure")
+            return real_open(path, flags, mode)
+        with patch("journal.os.open", side_effect=fail_marker):
+            with self.assertRaisesRegex(journal.JournalError, "blocked_marker_write"):
+                q.block(first)
+        delivery = q._db.execute("SELECT seq,id,body,attempt,phase FROM delivery").fetchone()
+        self.assertEqual(delivery[:3], queue_before[0])
+        self.assertEqual(delivery[4], "conflict_pending")
+        self.assertIsNone(q._db.execute("SELECT 1 FROM blocked").fetchone())
+        self.assertFalse(marker.exists())
+        q.close()
+        reopened = self.open()
+        self.assertEqual(reopened._db.execute("SELECT seq,id,body FROM queue ORDER BY seq").fetchall(),
+                         queue_before)
+        with self.assertRaisesRegex(journal.JournalError, "blocked_evidence_incomplete"):
+            reopened.blocked_info()
+        with self.assertRaisesRegex(journal.JournalError, "blocked_evidence_incomplete"):
+            reopened.claim(10000)
+
     def test_failed_conflict_intent_still_leaves_independent_cold_evidence(self):
         q = self.open()
         first = sample(1)

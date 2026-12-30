@@ -474,6 +474,17 @@ class MySQLAcceptanceTest(unittest.TestCase):
         return self.query("SELECT MAX(`sequence`) FROM observations WHERE probe_id=%s",
                           (PROBE_ID,))[0][0]
 
+    def test_startup_outage_exits_without_activation_or_http(self):
+        self.link.unlink()  # Only this fixture's link, never the MySQL socket.
+        for initialize in (False, True):
+            with self.subTest(initialize=initialize):
+                proc = self.start(initialize=initialize)
+                self.assertEqual(proc.next_event(time.monotonic() + 4),
+                                 {"event": "startup", "status": "DB_DEGRADED", "activated": None})
+                proc.finish(1)
+                self.assertFalse(proc.events, "Startup outage emitted extra events")
+                self.assertEqual(self.server.requests, [], "Probe sampled before activation")
+
     def test_real_http_mysql_restart_rejection_and_outage(self):
         proc = self.start(initialize=True)
         digest = self.activate(proc)
