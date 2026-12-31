@@ -14,7 +14,8 @@ from uuid import UUID, uuid4
 
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-_SIDECARS = ("-journal", "-wal", "-shm", "-blocked")
+_SIDECARS = ("-journal", "-wal", "-shm", "-blocked", "-guard")
+_EMPTY_GUARD = b"0" + bytes(40)
 _audit = logging.getLogger("storage.audit")
 _audit.addHandler(logging.NullHandler())
 _FIELDS = {"observation_id", "probe_id", "sequence", "target_id", "service_id", "revision",
@@ -122,6 +123,12 @@ def _pack(sample, probe_id):
     return sequence, identity, json.dumps(body, sort_keys=True, separators=(",", ":"))
 
 
+def _guard_record(row, attempt):
+    # Only the first byte is overwritten in the failure path. The rest binds
+    # it to the delivery whose full envelope is checked against the FIFO head.
+    return b"0" + row[0].to_bytes(8) + UUID(row[1]).bytes + UUID(attempt).bytes
+
+
 class Journal:
     def __init__(self, *, path, max_bytes, ttl_ms, probe_id):
         if (not isinstance(path, (str, Path))
@@ -133,10 +140,12 @@ class Journal:
         self._ttl = ttl_ms
         self._inflight = 0
         marker_path = Path(str(self._path) + "-blocked")
-        marker_present = marker_path.exists()
-        if marker_present and (not self._path.exists() or self._path.stat().st_size == 0):
-            raise JournalError("blocked_evidence_incomplete")
+        self._guard_path = Path(str(self._path) + "-guard")
         with _errors(), ExitStack() as resources:
+            marker_present = marker_path.exists()
+            guard_present = self._guard_path.exists()
+            if (marker_present or guard_present) and (not self._path.exists() or self._path.stat().st_size == 0):
+                raise JournalError("blocked_evidence_incomplete")
             self._db = db = _open(Path(path), max_bytes, resources)
             empty = db.execute("PRAGMA page_count").fetchone()[0] == 0
             with db:
@@ -163,11 +172,36 @@ class Journal:
                 if db.execute("SELECT probe FROM state LIMIT 2").fetchall() != [(probe_id,)]:
                     raise JournalError("probe_mismatch")
             # Reserve space before filling the queue, including at its page ceiling.
-            with db:
-                db.execute("""CREATE TABLE IF NOT EXISTS delivery (slot INTEGER PRIMARY KEY,
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery'").fetchone():
+                if guard_present or marker_present:
+                    raise JournalError("blocked_evidence_incomplete")
+                db.execute("""CREATE TABLE delivery (slot INTEGER PRIMARY KEY,
                     seq INTEGER, id TEXT, body TEXT, attempt TEXT, phase TEXT, reserve TEXT) STRICT""")
-                db.execute("INSERT OR IGNORE INTO delivery VALUES (1,NULL,NULL,NULL,NULL,NULL,?)",
-                           (" " * 2048,))
+                with db:
+                    db.execute("INSERT INTO delivery VALUES (1,NULL,NULL,NULL,NULL,NULL,?)",
+                               (" " * 2048,))
+            if db.execute("SELECT slot FROM delivery").fetchall() != [(1,)]:
+                raise JournalError("blocked_evidence_incomplete")
+            # Keep a private, allocated byte open before any MySQL operation.
+            # Even if SQLite cannot commit and a new marker cannot be created,
+            # an in-place failure latch does not need a new directory entry.
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                self._guard = os.open(self._guard_path, flags)
+            except FileNotFoundError:
+                if marker_present or db.execute("SELECT 1 FROM delivery WHERE seq IS NOT NULL OR phase IS NOT NULL").fetchone():
+                    raise JournalError("blocked_evidence_incomplete") from None
+                self._guard = os.open(self._guard_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                resources.callback(os.close, self._guard)
+                if os.write(self._guard, _EMPTY_GUARD) != len(_EMPTY_GUARD):
+                    raise JournalError("journal_io")
+            else:
+                resources.callback(os.close, self._guard)
+            _private_file(os.fstat(self._guard))
+            os.fsync(self._guard)
+            self._sync_directory()
+            self._claimed = None
+            self._failed = False
             self._verify = False
             self._resources = resources.pop_all()
 
@@ -260,16 +294,30 @@ class Journal:
             row = _pack(sample, self._probe)
             with _errors():
                 self._verify = self.recovery_pending()
-                if not self._verify:
-                    with self._db as db:
-                        db.execute("""UPDATE delivery SET seq=?, id=?, body=?, attempt=?,
-                                      phase='preparing', reserve='' WHERE slot=1""",
-                                   (*row, str(uuid4())))
-                    self._sync_directory()
-                    with self._db as db:
-                        db.execute("UPDATE delivery SET phase='inflight' WHERE slot=1")
+                if self._verify:
+                    attempt = self._db.execute("SELECT attempt FROM delivery").fetchone()[0]
+                else:
+                    attempt = self._prepare(row)
+                self._claimed = (row, attempt)
             self._inflight = sample["sequence"]
         return sample
+
+    def _prepare(self, row):
+        attempt = str(uuid4())
+        with _errors():
+            with self._db as db:
+                db.execute("""UPDATE delivery SET seq=?, id=?, body=?, attempt=?,
+                              phase='preparing', reserve=? WHERE slot=1""",
+                           (*row, attempt, str(os.fstat(self._guard).st_ino)))
+            record = _guard_record(row, attempt)
+            if os.pwrite(self._guard, record, 0) != len(record):
+                raise JournalError("blocked_guard_write")
+            os.fsync(self._guard)
+            self._sync_directory()
+            with self._db as db:
+                db.execute("UPDATE delivery SET phase='inflight' WHERE slot=1")
+                self.blocked_info()
+        return attempt
 
     def _sync_directory(self):
         directory = os.open(self._path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -280,6 +328,13 @@ class Journal:
 
     def blocked_info(self):
         """Verify the actual head, independent completion and both conflict records."""
+        with _errors():
+            info = os.fstat(self._guard)
+            _private_file(info)
+            guard = os.pread(self._guard, len(_EMPTY_GUARD) + 1, 0)
+            if (self._failed or not os.path.samestat(info, self._guard_path.lstat())
+                    or len(guard) != len(_EMPTY_GUARD) or guard[:1] != b"0"):
+                raise JournalError("blocked_evidence_incomplete")
         marker = Path(str(self._path) + "-blocked")
         value = None
         try:
@@ -295,9 +350,15 @@ class Journal:
             raise JournalError("blocked_marker_invalid") from None
         with _errors():
             table = self._db.execute("SELECT seq,id,body,reason FROM blocked ORDER BY seq").fetchall()
-            delivery = self._db.execute("SELECT seq,id,body,attempt,phase FROM delivery").fetchone()
+            delivery = self._db.execute("SELECT seq,id,body,attempt,phase,reserve FROM delivery WHERE slot=1").fetchone()
             head = self._db.execute("SELECT seq,id,body FROM queue ORDER BY seq LIMIT 1").fetchone()
-            if delivery[0] is not None and delivery[:3] != head:
+            if delivery is None:
+                raise JournalError("blocked_evidence_incomplete")
+            if delivery[4] is None:
+                if delivery[:4] != (None,) * 4 or delivery[5] != " " * 2048:
+                    raise JournalError("blocked_evidence_incomplete")
+            elif (delivery[:3] != head or delivery[5] != str(info.st_ino)
+                  or not isinstance(delivery[3], str) or guard != _guard_record(head, delivery[3])):
                 raise JournalError("blocked_evidence_mismatch")
             phase = delivery[4]
             if value is None and not table and phase in (None, "inflight"):
@@ -306,7 +367,7 @@ class Journal:
                 raise JournalError("blocked_evidence_incomplete")
             expected = {"format": 3, "sequence": delivery[0], "observation_id": delivery[1],
                         "body": delivery[2], "attempt": delivery[3], "reason": table[0][3]}
-            if value != expected or table[0][:3] != head or delivery[:3] != head:
+            if value != expected or table[0][:3] != head or table[0][3] != "observation_conflict":
                 raise JournalError("blocked_evidence_mismatch")
             return {"sequence": head[0], "observation_id": head[1], "reason": table[0][3]}
 
@@ -314,40 +375,48 @@ class Journal:
         """Complete only after the conflict row and sidecar are independently durable."""
         row = _pack(sample, self._probe)
         marker = Path(str(self._path) + "-blocked")
-        with _errors():
-            head = self._db.execute("SELECT seq,id,body FROM queue ORDER BY seq LIMIT 1").fetchone()
-        if head != row:
-            raise JournalError("block_mismatch")
-        if marker.exists():
+        if self._claimed is None:
+            # Direct callers must use the same preparation as replay_one.
             info = self.blocked_info()
-            if info != {"sequence": row[0], "observation_id": row[1], "reason": reason}:
-                raise JournalError("blocked_evidence_mismatch")
-            return
-        # Persist a conflict intent before writing either independent evidence.
-        # If a later SQLite transaction, sidecar write, or directory sync fails,
-        # the intent phase itself keeps cold restart from treating this known
-        # conflict as an ordinary unknown acknowledgement.
-        with _errors(), self._db as db:
-            current = db.execute("SELECT seq,id,body,attempt,phase FROM delivery").fetchone()
-            if current[0] is None:
-                attempt = str(uuid4())
-                db.execute("""UPDATE delivery SET seq=?,id=?,body=?,attempt=?,phase='conflict_pending',
-                              reserve='' WHERE slot=1""", (*row, attempt))
-            elif current[:3] != row or current[4] not in ("inflight", "conflict_pending", "conflict"):
-                raise JournalError("blocked_evidence_incomplete")
-            else:
-                attempt = current[3]
-                if current[4] == "inflight":
-                    db.execute("UPDATE delivery SET phase='conflict_pending' WHERE slot=1")
-        # Keep the phase transition separate so a failed conflict-row commit
-        # cannot roll the durable intent back to ordinary inflight state.
-        # The pending phase is already a durable fail-closed record.
+            with _errors():
+                head = self._db.execute("SELECT seq,id,body FROM queue ORDER BY seq LIMIT 1").fetchone()
+                if head != row:
+                    raise JournalError("block_mismatch")
+                if info is not None:
+                    if info["reason"] != reason:
+                        raise JournalError("blocked_evidence_mismatch")
+                    return
+                if self.recovery_pending():
+                    attempt = self._db.execute("SELECT attempt FROM delivery").fetchone()[0]
+                else:
+                    attempt = self._prepare(row)
+        else:
+            # No fallible read before attempting to record a known conflict.
+            claimed, attempt = self._claimed
+            if claimed != row:
+                raise JournalError("block_mismatch")
         intent_error = None
         try:
+            with _errors(), self._db as db:
+                changed = db.execute("""UPDATE delivery SET phase='conflict_pending'
+                    WHERE slot=1 AND phase='inflight' AND seq=? AND id=? AND body=? AND attempt=?
+                    AND seq=(SELECT min(seq) FROM queue)""", (*row, attempt))
+                if changed.rowcount != 1:
+                    raise JournalError("blocked_evidence_mismatch")
             with _errors(), self._db as db:
                 db.execute("UPDATE delivery SET phase='conflict' WHERE slot=1")
         except JournalError as error:
             intent_error = error
+            self._failed = True
+            # A failed first UPDATE or COMMIT can leave only ordinary inflight
+            # state. Latch the failure even when creating -blocked will fail.
+            # Never let failure of one channel skip the independent marker.
+            try:
+                if os.pwrite(self._guard, b"1", 0) != 1:
+                    raise OSError("short guard write")
+                os.fsync(self._guard)
+            except OSError:
+                intent_error = JournalError("blocked_guard_write")
         payload = json.dumps({"format": 3, "sequence": row[0], "observation_id": row[1],
                               "reason": reason, "body": row[2], "attempt": attempt},
                              sort_keys=True, separators=(",", ":"))
@@ -372,13 +441,17 @@ class Journal:
         with _errors(), self._db as db:
             db.execute("UPDATE delivery SET phase='complete' WHERE slot=1")
         self.blocked_info()
+        self._claimed = None
 
     def release(self):
         self._inflight = 0
+        self._claimed = None
 
     def ack(self, sample):
         """Call only after MySQL confirmed this exact observation."""
         row = _pack(sample, self._probe)
+        if self.blocked_info() is not None:
+            raise JournalError("blocked_observation_conflict")
         with _errors(), self._db as db:
             deleted = db.execute("""DELETE FROM queue WHERE seq=? AND id=? AND body=?
                                     AND seq=(SELECT min(seq) FROM queue)""", row)

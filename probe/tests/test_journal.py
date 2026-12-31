@@ -104,6 +104,7 @@ options, item = json.load(sys.stdin)
         q = self.open()
         item = sample(1)
         q.put(item, 0)
+        q.claim(0)
         with patch("journal.os.open", side_effect=OSError("inject")):
             with self.assertRaisesRegex(journal.JournalError, "blocked_marker_write"):
                 q.block(item)
@@ -114,6 +115,7 @@ options, item = json.load(sys.stdin)
         q = self.open()
         item = sample(1)
         q.put(item, 0)
+        q.claim(0)
         fsync = journal.os.fsync
         calls = [0]
         def fail_directory(fd):
@@ -252,8 +254,10 @@ options, item = json.load(sys.stdin)
         for path in (link, alias / self.path.name, self.path.name, self.root / "missing" / "db"):
             with self.assertRaises(journal.JournalError):
                 self.open(path=path)
-        for suffix in ("-journal", "-wal", "-shm"):
+        for suffix in ("-journal", "-wal", "-shm", "-guard"):
             sidecar = Path(str(self.path) + suffix)
+            if suffix == "-guard":
+                sidecar.rename(self.root / "original-guard")
             sidecar.symlink_to(self.root / "absent")
             with self.assertRaises(journal.JournalError):
                 self.open()
@@ -280,7 +284,7 @@ else:
         self.assertEqual(self.open().cursor, 0)
 
     def test_sqlite_sidecars_cannot_be_used_as_a_second_queue(self):
-        for suffix in ("-journal", "-wal", "-shm"):
+        for suffix in ("-journal", "-wal", "-shm", "-guard"):
             with self.assertRaises(journal.JournalError):
                 self.open(path=str(self.path) + suffix)
         q = self.open()
@@ -415,6 +419,117 @@ finally:
         with self.assertRaises(journal.JournalError):
             q.claim(1)
         self.assertEqual(q.peek(1), first)
+
+    def test_guard_preparation_fails_before_delivery_and_keeps_queue(self):
+        from runtime import replay_one
+        from unittest.mock import Mock
+
+        for fault in ("short_write", "file_sync", "directory_sync"):
+            options = dict(path=str(self.root / fault))
+            with self.subTest(fault=fault):
+                q = self.open(**options)
+                q.put(sample(1), 0)
+                store = Mock()
+                inject = {"short_write": patch("journal.os.pwrite", return_value=0),
+                          "file_sync": patch("journal.os.fsync", side_effect=OSError()),
+                          "directory_sync": patch.object(q, "_sync_directory", side_effect=OSError())}
+                with inject[fault], self.assertRaises(journal.JournalError):
+                    replay_one(q, store, 1)
+                store.append.assert_not_called()
+                store.verify.assert_not_called()
+                q.close()
+                q = self.open(**options)
+                with self.assertRaises(journal.JournalError):
+                    q.claim(2000)
+                self.assertEqual(q._db.execute("SELECT count(*) FROM queue").fetchone(), (1,))
+
+    def test_inflight_guard_cannot_be_lost_replaced_or_rebound(self):
+        for fault in ("missing", "truncated", "other_head", "other_attempt", "replacement", "no_db"):
+            with self.subTest(fault=fault):
+                path = self.root / fault
+                guard = Path(str(path) + "-guard")
+                q = self.open(path=path)
+                first = sample(1)
+                q.put(first, 0)
+                q.claim(1)
+                q.close()
+                original = guard.read_bytes()
+                self.assertEqual(stat.S_IMODE(guard.stat().st_mode), 0o600)
+                if fault == "missing":
+                    guard.unlink()
+                    with self.assertRaises(journal.JournalError):
+                        self.open(path=path)
+                    self.assertFalse(guard.exists())
+                    continue
+                if fault == "no_db":
+                    path.rename(self.root / "saved.db")
+                    with self.assertRaises(journal.JournalError):
+                        self.open(path=path)
+                    self.assertFalse(path.exists())
+                    continue
+                if fault == "truncated":
+                    guard.write_bytes(b"0")
+                elif fault == "other_head":
+                    guard.write_bytes(original[:1] + (2).to_bytes(8) + original[9:])
+                elif fault == "other_attempt":
+                    guard.write_bytes(original[:-16] + uuid4().bytes)
+                else:
+                    guard.rename(self.root / "old-guard")
+                    guard.write_bytes(original)
+                    guard.chmod(0o600)
+                q = self.open(path=path)
+                with self.assertRaises(journal.JournalError):
+                    q.claim(2000)
+                with self.assertRaises(journal.JournalError):
+                    q.ack(first)
+                self.assertEqual(q._db.execute("SELECT id FROM queue").fetchone(), (first["observation_id"],))
+
+    def test_all_channels_refuse_writes_stop_even_without_persistent_trace(self):
+        q = self.open()
+        first = sample(1)
+        q.put(first, 0)
+        q.put(sample(2), 0)
+        q.claim(1)
+        q._db.execute("""CREATE TEMP TRIGGER deny_first BEFORE UPDATE OF phase ON delivery
+                        WHEN new.phase='conflict_pending' BEGIN SELECT RAISE(FAIL, 'first'); END""")
+        guard = Path(str(self.path) + "-guard")
+        before = guard.read_bytes()
+        with (patch("journal.os.pwrite", side_effect=OSError()) as latch,
+              patch("journal.os.open", side_effect=OSError()) as marker,
+              self.assertRaises(journal.JournalError)):
+            q.block(first)
+        latch.assert_called_once_with(q._guard, b"1", 0)
+        self.assertEqual(marker.call_args.args[0], Path(str(self.path) + "-blocked"))
+        self.assertEqual(guard.read_bytes(), before)
+        self.assertEqual(q._db.execute("SELECT phase FROM delivery").fetchone(), ("inflight",))
+        q.release()
+        with self.assertRaises(journal.JournalError):
+            q.ack(first)
+        with self.assertRaises(journal.JournalError):
+            q.claim(2000)
+        self.assertEqual(q._db.execute("SELECT count(*) FROM queue").fetchone(), (2,))
+        self.assertEqual(q.cursor, 2)
+
+    def test_first_intent_failure_and_guard_failure_still_try_marker(self):
+        for fault in ("pwrite", "fsync"):
+            with self.subTest(fault=fault):
+                path = self.root / fault
+                q = self.open(path=path)
+                first = sample(1)
+                q.put(first, 0)
+                q.claim(1)
+                q._db.execute("""CREATE TEMP TRIGGER deny_first BEFORE UPDATE OF phase ON delivery
+                                WHEN new.phase='conflict_pending' BEGIN SELECT RAISE(FAIL, 'first'); END""")
+                with patch("journal.os." + fault, side_effect=OSError()) as failed:
+                    with self.assertRaises(journal.JournalError):
+                        q.block(first)
+                self.assertEqual(failed.call_args_list[0].args[0], q._guard)
+                marker = json.loads(Path(str(path) + "-blocked").read_text())
+                self.assertEqual(marker["observation_id"], first["observation_id"])
+                q.close()
+                q = self.open(path=path)
+                with self.assertRaises(journal.JournalError):
+                    q.claim(2000)
 
     def test_completed_sidecar_from_other_attempt_or_head_cannot_be_reused(self):
         q = self.open()

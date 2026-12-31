@@ -452,7 +452,7 @@ class RuntimeTest(unittest.TestCase):
         from unittest.mock import Mock
 
         for fault in ("insert", "commit", "file_sync", "directory_sync",
-                      "combined_intent_marker"):
+                      "combined_intent_marker", "first_update_marker", "first_commit_marker"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
                 options = dict(path=str(Path(root) / "queue.db"), max_bytes=65536,
                                ttl_ms=1, probe_id="runtime-test")
@@ -464,6 +464,7 @@ class RuntimeTest(unittest.TestCase):
                 second = first | dict(sequence=2, observation_id=str(uuid4()))
                 q.put(first, 0)
                 q.put(second, 0)
+                before = q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall()
                 q.claim(0)
                 q.release()
                 if fault == "insert":
@@ -471,23 +472,32 @@ class RuntimeTest(unittest.TestCase):
                 if fault == "combined_intent_marker":
                     q._db.execute("""CREATE TEMP TRIGGER deny_conflict_intent BEFORE UPDATE OF phase ON delivery
                                     WHEN new.phase='conflict' BEGIN SELECT RAISE(FAIL, 'intent'); END""")
+                if fault == "first_update_marker":
+                    q._db.execute("""CREATE TEMP TRIGGER deny_first BEFORE UPDATE OF phase ON delivery
+                                    WHEN new.phase='conflict_pending' BEGIN SELECT RAISE(FAIL, 'first'); END""")
                 inserted = [False]
+                denied = []
                 def deny_commit(action, arg1, arg2, database, source):
-                    if action == sqlite3.SQLITE_INSERT and arg1 == "blocked":
+                    if fault == "first_commit_marker" and action == sqlite3.SQLITE_UPDATE and arg1 == "delivery":
+                        inserted[0] = True
+                    elif action == sqlite3.SQLITE_INSERT and arg1 == "blocked":
                         inserted[0] = True
                     if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT" and inserted[0]:
+                        denied.append(arg1)
                         inserted[0] = False
                         return sqlite3.SQLITE_DENY
                     return sqlite3.SQLITE_OK
-                if fault == "commit":
+                if fault in ("commit", "first_commit_marker"):
                     q._db.set_authorizer(deny_commit)
                 sync = "journal.os.fsync" if fault == "file_sync" else "journal.Journal._sync_directory"
                 from contextlib import nullcontext
-                if fault == "combined_intent_marker":
+                attempted = []
+                if fault.endswith("_marker"):
                     marker = Path(options["path"] + "-blocked")
                     real_open = journal.os.open
                     def fail_marker(path, flags, mode=0o777):
                         if Path(path) == marker:
+                            attempted.append(path)
                             raise OSError("marker")
                         return real_open(path, flags, mode)
                     injected = patch("journal.os.open", side_effect=fail_marker)
@@ -498,28 +508,41 @@ class RuntimeTest(unittest.TestCase):
                 with injected, self.assertRaises(JournalError):
                     replay_one(q, store, 0)
                 q._db.set_authorizer(None)
+                store.verify.assert_called_once_with(first)
+                if fault in ("commit", "first_commit_marker"):
+                    self.assertEqual(denied, ["COMMIT"])
+                if fault.endswith("_marker"):
+                    self.assertEqual(attempted, [marker])
+                    self.assertFalse(marker.exists())
+                if fault.startswith("first_"):
+                    self.assertEqual(q._db.execute("SELECT phase FROM delivery").fetchone(), ("inflight",))
+                    self.assertEqual(Path(options["path"] + "-guard").read_bytes()[:1], b"1")
                 q.close()
                 self.local["journal"] = options.copy()
                 del self.local["journal"]["probe_id"]
                 self.candidate["revision"] = 5
                 self.save()
-                with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
-                      patch("storage.Store") as store_class, patch("runtime.watch") as watch,
-                      patch("sys.stdout", new_callable=io.StringIO) as output):
-                    self.assertEqual(serve(self.args), 1)
-                event = json.loads(output.getvalue())
-                self.assertEqual(event["status"], "JOURNAL_ERROR")
-                self.assertIs(event["possible_gap"], True)
-                store_class.return_value.activate.assert_not_called()
-                store_class.return_value.initialize.assert_not_called()
-                store_class.return_value.verify.assert_not_called()
-                watch.assert_not_called()
+                for same in (False, True):
+                    with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
+                          patch("storage.Store") as store_class, patch("runtime.watch") as watch,
+                          patch("sys.stdout", new_callable=io.StringIO) as output):
+                        db = store_class.return_value
+                        db.verify.return_value = same
+                        self.assertEqual(serve(self.args), 1)
+                    event = json.loads(output.getvalue())
+                    self.assertEqual(event["status"], "JOURNAL_ERROR")
+                    self.assertIs(event["possible_gap"], True)
+                    db.activate.assert_not_called()
+                    db.initialize.assert_not_called()
+                    db.verify.assert_not_called()
+                    db.append.assert_not_called()
+                    watch.assert_not_called()
                 q = Journal(**options)
                 try:
                     with self.assertRaises(JournalError):
                         q.peek(10000)
-                    self.assertEqual(q._db.execute("SELECT seq,id FROM queue ORDER BY seq").fetchall(),
-                                     [(1, first["observation_id"]), (2, second["observation_id"])])
+                    self.assertEqual(q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall(), before)
+                    self.assertEqual(q._db.execute("SELECT expired FROM state").fetchone(), (0,))
                     self.assertEqual(q.cursor, 2)
                 finally:
                     q.close()
