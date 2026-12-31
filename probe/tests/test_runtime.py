@@ -253,7 +253,7 @@ class RuntimeTest(unittest.TestCase):
                 else:
                     self.assertIn("可能有数据缺口", out.getvalue())
 
-    def run_service(self, schedule, append, *, identity=None, ttl_ms=60_000):
+    def run_service(self, schedule, append, *, identity=None, ttl_ms=60_000, verify=None):
         self.local["journal"]["ttl_ms"] = ttl_ms
         self.save()
         with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="not-in-audit"),
@@ -263,7 +263,7 @@ class RuntimeTest(unittest.TestCase):
             store.return_value.activate.return_value = 0
             store.return_value.history.return_value = {}
             store.return_value.append.side_effect = append
-            store.return_value.verify.side_effect = storage.Unavailable()
+            store.return_value.verify.side_effect = verify or storage.Unavailable()
             if identity:
                 with patch("runtime.uuid.uuid4", return_value=identity):
                     result = serve(self.args)
@@ -275,6 +275,49 @@ class RuntimeTest(unittest.TestCase):
     async def submit(emit, target):
         await emit(target, 1000, dict(status="HEALTHY", reason="http_ok", http_status=200,
                                       duration_ms=1, observed_ms=1001))
+
+    def test_online_recovery_distinguishes_verification_from_resubmission(self):
+        import asyncio
+        import threading
+
+        real_ack = journal.Journal.ack
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.local["journal"]["path"] += "-next"
+                complete = threading.Event()
+                attempts = []
+
+                def append(row):
+                    attempts.append(row)
+                    if len(attempts) == 1:
+                        raise storage.Unavailable()
+
+                def ack(queue, row):
+                    real_ack(queue, row)
+                    complete.set()
+
+                async def schedule(targets, emit, stop):
+                    await self.submit(emit, targets[0])
+                    self.assertTrue(await asyncio.to_thread(complete.wait, 3))
+                    stop.set()
+
+                with patch.object(journal.Journal, "ack", ack):
+                    code, events, _ = self.run_service(schedule, append, verify=lambda _: same)
+                self.assertEqual(code, 0)
+                self.assertEqual(attempts, [attempts[0]] * (1 if same else 2))
+                initial, = [e for e in events if e["event"] == "observation"]
+                self.assertIs(initial["committed"], False)
+                self.assertEqual(initial["database"], "DB_DEGRADED")
+                replay, = [e for e in events if e["event"] == "replay"]
+                for key in ("observation_id", "sequence", "revision"):
+                    self.assertEqual(replay[key], initial[key])
+                self.assertIs(replay["verified_only"], same)
+                self.assertIs(replay["committed"], True)
+                self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(replay["journal"]["pending"], 0)
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    report(replay, False)
+                self.assertIn("已确认原记录" if same else "已补交", out.getvalue())
 
     def test_indeterminate_delivery_during_backoff_stays_protected_past_ttl(self):
         import asyncio
@@ -450,6 +493,68 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(rows[0]["database"], "OK")
         self.assertIs(rows[0]["journal_acked"], False)
         self.assertEqual(rows[0]["unconfirmed"], 1)
+
+    def test_local_failure_does_not_blame_database_for_undelivered_second_target(self):
+        import asyncio
+        import threading
+
+        self.policy["targets"].append(self.policy["targets"][0] | dict(target_id="second"))
+        self.candidate["targets"].append(self.candidate["targets"][0] | dict(target_id="second"))
+        self.local["targets"].append(self.endpoint | dict(target_id="second"))
+        real_ack, real_stats = journal.Journal.ack, journal.Journal.stats
+        for ack_failed, stats_failed in ((True, False), (True, True), (False, True)):
+            with self.subTest(ack_failed=ack_failed, stats_failed=stats_failed):
+                self.local["journal"]["path"] += "-next"
+                started, release, attempted = threading.Event(), threading.Event(), threading.Event()
+                sent = []
+
+                def append(sample):
+                    sent.append(sample)
+                    started.set()
+                    self.assertTrue(release.wait(3))
+
+                async def schedule(targets, emit, stop):
+                    try:
+                        await self.submit(emit, targets[0])
+                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        await self.submit(emit, targets[1])
+                    finally:
+                        release.set()
+                    await asyncio.wait_for(stop.wait(), 3)
+
+                def ack(queue, sample):
+                    attempted.set()
+                    if ack_failed:
+                        raise journal.JournalError("journal_io")
+                    real_ack(queue, sample)
+
+                def stats(queue, now):
+                    if stats_failed and attempted.is_set():
+                        raise journal.JournalError("journal_busy")
+                    return real_stats(queue, now)
+
+                with patch.object(journal.Journal, "ack", ack), patch.object(journal.Journal, "stats", stats):
+                    code, events, _ = self.run_service(schedule, append)
+                self.assertEqual(code, 1)
+                self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+                self.assertIs(events[-1]["possible_gap"], True)
+                self.assertEqual(events[-1]["reason"], "journal_io" if ack_failed else "journal_busy")
+                a, b = [e for e in events if e["event"] == "observation"]
+                self.assertEqual([s["observation_id"] for s in sent], [a["observation_id"]])
+                self.assertEqual((a["target_id"], b["target_id"]), ("api", "second"))
+                self.assertIs(a["committed"], True)
+                self.assertIs(a["journal_acked"], not ack_failed)
+                self.assertIs(b["committed"], False)
+                self.assertEqual((a["database"], b["database"]), ("OK", "OK"))
+                for event in (a, b):
+                    self.assertEqual(event["unconfirmed"], None if stats_failed else 2)
+                q = journal.Journal(**self.local["journal"], probe_id="runtime-test")
+                try:
+                    self.assertEqual(q.cursor, 2)
+                    ids = q._db.execute("SELECT id FROM queue ORDER BY seq").fetchall()
+                    self.assertEqual(ids, [(s["observation_id"],) for s in ((a, b) if ack_failed else (b,))])
+                finally:
+                    q.close()
 
     def prepare_delivery(self, *, conflict=False):
         from uuid import uuid4

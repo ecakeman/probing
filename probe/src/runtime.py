@@ -194,6 +194,7 @@ def now_ms():
 async def watch(config, sequence, previous, store, output, journal, pool):
     import scheduler
     import storage
+    from journal import JournalError
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -318,14 +319,21 @@ async def watch(config, sequence, previous, store, output, journal, pool):
         # workers finish any SQLite transaction and surface its result.
         wake.set()
         await asyncio.gather(*tasks, return_exceptions=True)
+        stats_error = None
         if waiting:
-            # A missing reply on shutdown means unknown, even when the row
-            # eventually commits. Report its target result before exiting.
-            failures = 1
-            flush_waiting(await loop.run_in_executor(pool, journal.stats, now_ms()))
+            # Unsent rows are unconfirmed, not evidence of a database outage.
+            # Losing journal metrics must not hide the results or the first error.
+            try:
+                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+            except JournalError as exc:
+                stats_error = exc
+                stats = None
+            flush_waiting(stats)
         for task in tasks:
             if not task.cancelled():
                 task.result()
+        if stats_error is not None:
+            raise stats_error
 
 
 def serve(args):

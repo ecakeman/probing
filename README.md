@@ -67,7 +67,7 @@ python3.12 -I -S -B probe/src diagnose --policy /tmp/policy.json --json
 python3.12 -I -B probe/src run candidate.json --policy policy.json --local local.json --init-db --json
 ~~~
 
-启动时核对配置版本和摘要。相同版本可按原内容重启，改端口、路径、阈值或预算须递增版本。运行中每行一个事件，按 Ctrl+C 停止。`HEALTHY`、`UNHEALTHY` 是本次有效观测；超时为 `UNAVAILABLE`。`DB_DEGRADED` 表示数据库未确认，不能用来判断服务故障。启动时必须能连接 MySQL。运行中断库时先查看 `journal.pending` 和 `oldest_age_ms`。重启要用原日志路径。恢复时按原 ID 核账，冷启动的 `replay` 可能先于 `activated`。`verified_only=true` 表示只读确认原记录，`false` 表示重提获确认。`committed=false` 时不能认作已落库。`committed=true` 且 `journal_acked=false` 表示 MySQL 已确认、本机清理未确认；按日志故障保全现场，重启后先核对原件，勿手工重复写入。
+启动时核对配置版本和摘要。相同版本可按原内容重启，改端口、路径、阈值或预算须递增版本。运行中每行一个事件，按 Ctrl+C 停止。`HEALTHY`、`UNHEALTHY` 是本次有效观测；超时为 `UNAVAILABLE`。`DB_DEGRADED` 表示数据库未确认，不能用来判断服务故障。启动时必须能连接 MySQL。运行中断库时先查看 `journal.pending` 和 `oldest_age_ms`。重启要用原日志路径。恢复时按原 ID 核账，冷启动的 `replay` 可能先于 `activated`。`verified_only=true` 表示只读确认原记录，`false` 表示重提获确认。`committed=false` 时不能认作已落库。`committed=true` 且 `journal_acked=false` 表示 MySQL 已确认、本机清理未确认；按日志故障保全现场，重启后先核对原件，勿手工重复写入。停机时尚未交付的其他样本会单独报未确认，不代表数据库故障。
 
 日志满时保留旧项、拒收新项；到期移除并累计 `gap_count`，用 `last_gap` 区分 `capacity` 与 `ttl`。`JOURNAL_ERROR` 表示无法可靠继续，可能有缺口。停用自动拉起，保全原目录（含 `recovery.db-guard`、阻断旁文件及 SQLite 文件）、队首、游标与告警。交付前会同步绑定当前队首和本次尝试的故障位；原位标记和其他通道全部拒写时，重启无法区分无痕冲突与普通丢回执。须先恢复并核验介质，按 MySQL 两种唯一键、原件和审计记录人工对账，明确处置及缺口后再用原路径恢复。不要删除日志或用旧版覆盖游标。
 
