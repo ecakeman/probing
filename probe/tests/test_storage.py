@@ -273,7 +273,10 @@ class StorageTest(unittest.TestCase):
                 stats = pool.submit(queue.stats, now).result()
                 self.assertEqual(stats["pending"], 1)
                 event = next(item for item in output if item.get("event") == "observation")
-                self.assertIs(event["committed"], False)
+                self.assertIs(event["committed"], True)
+                self.assertEqual(event["database"], "OK")
+                self.assertIs(event["journal_acked"], False)
+                self.assertEqual(event["unconfirmed"], 1)
                 exact = {key: event[key] for key in ("observation_id", "probe_id", "sequence",
                         "target_id", "service_id", "revision", "planned_ms", "observed_ms",
                         "status", "reason", "http_status", "duration_ms", "stale_ms")}
@@ -283,7 +286,9 @@ class StorageTest(unittest.TestCase):
             restarted = Journal(**options)
             resumed_store = storage.Store(**self.options)
             try:
-                self.assertEqual(runtime.replay_one(restarted, resumed_store, now), exact)
+                with patch.object(resumed_store, "append") as append:
+                    self.assertEqual(runtime.replay_one(restarted, resumed_store, now), exact)
+                    append.assert_not_called()
                 self.assertIsNone(runtime.replay_one(restarted, resumed_store, now))
                 self.assertEqual(restarted.stats(now)["pending"], 0)
                 for clause, params in (("observation_id=%s", (exact["observation_id"],)),

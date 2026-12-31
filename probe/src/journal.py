@@ -12,6 +12,8 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from config import _unique
+
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SIDECARS = ("-journal", "-wal", "-shm", "-blocked", "-guard")
@@ -339,14 +341,15 @@ class Journal:
         value = None
         try:
             with marker.open("r", encoding="utf-8") as stream:
-                value = json.load(stream)
+                value = json.load(stream, object_pairs_hook=_unique)
             if (not isinstance(value, dict)
                     or set(value) != {"format", "sequence", "observation_id", "reason", "body", "attempt"}
-                    or value["format"] != 3):
+                    or not _integer(value["format"], 3, 3)
+                    or not _integer(value["sequence"], 1)):
                 raise JournalError("blocked_marker_invalid")
         except FileNotFoundError:
             pass
-        except (json.JSONDecodeError, UnicodeError, ValueError, OSError):
+        except (ValueError, RecursionError, OSError):
             raise JournalError("blocked_marker_invalid") from None
         with _errors():
             table = self._db.execute("SELECT seq,id,body,reason FROM blocked ORDER BY seq").fetchall()

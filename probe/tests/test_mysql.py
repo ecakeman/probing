@@ -548,6 +548,14 @@ class MySQLAcceptanceTest(unittest.TestCase):
 
         self.link.symlink_to(self.socket)
         proc = self.start()
+        replay = proc.next_event(time.monotonic() + 4)
+        self.assertEqual(replay["event"], "replay")
+        for key in ("observation_id", "sequence", "revision"):
+            self.assertEqual(replay[key], offline[key])
+        self.assertIs(replay["committed"], True)
+        self.assertIs(replay["verified_only"], False)
+        self.assertIs(replay["journal_acked"], True)
+        self.check_journal_stats(replay)
         self.assertEqual(self.activate(proc), digest)
         deadline = min(self.deadline, time.monotonic() + 4)
         # Take the first new observation, even if it was already buffered.
@@ -557,6 +565,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.stop_and_check_drained(proc)
         self.check_durable(online, count=1)
         self.check_durable(offline, count=1)
+        self.assertEqual([e for e in proc.history if e.get("event") == "replay"
+                          and e["observation_id"] == offline["observation_id"]], [replay])
         self.assertLess(time.monotonic(), self.deadline)
 
     def test_legacy_full_journal_refuses_startup_without_mutation_or_probe(self):

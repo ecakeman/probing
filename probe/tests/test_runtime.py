@@ -444,6 +444,139 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(events[-1]["reason"], "journal_io")
         self.assertIs(events[-1]["possible_gap"], True)
 
+        rows = [event for event in events if event["event"] == "observation"]
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["committed"], True)
+        self.assertEqual(rows[0]["database"], "OK")
+        self.assertIs(rows[0]["journal_acked"], False)
+        self.assertEqual(rows[0]["unconfirmed"], 1)
+
+    def prepare_delivery(self, *, conflict=False):
+        from uuid import uuid4
+
+        self.local["journal"]["ttl_ms"] = 1
+        self.candidate["revision"] = 5
+        self.save()
+        first = dict(observation_id=str(uuid4()), probe_id="runtime-test", sequence=1,
+                     target_id="api", service_id="billing", revision=4, planned_ms=0,
+                     observed_ms=1, status="HEALTHY", reason="http_ok", http_status=200,
+                     duration_ms=1, stale_ms=2000)
+        q = journal.Journal(**self.local["journal"], probe_id="runtime-test")
+        try:
+            q.put(first, 0)
+            if conflict:
+                q.put(first | dict(sequence=2, observation_id=str(uuid4())), 0)
+            q.claim(0)
+            if conflict:
+                q.block(first)
+            return first, q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall()
+        finally:
+            q.close()
+
+    def cold_start(self, same):
+        with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="fixture"),
+              patch("storage.Store") as factory, patch("runtime.watch") as watch,
+              patch("sys.stdout", new_callable=io.StringIO) as output):
+            store = factory.return_value
+            store.verify.return_value = same
+            store.activate.return_value = 0
+            code = serve(self.args)
+            if code:
+                store.initialize.assert_not_called()
+                store.activate.assert_not_called()
+                watch.assert_not_called()
+            return code, [json.loads(line) for line in output.getvalue().splitlines()], store
+
+    def test_cold_replay_reports_original_revision_and_action_once(self):
+        for same in (False, True):
+            with self.subTest(same=same):
+                self.local["journal"]["path"] += "-next"
+                first, _ = self.prepare_delivery()
+                code, events, store = self.cold_start(same)
+                self.assertEqual(code, 0)
+                store.verify.assert_called_once_with(first)
+                if same:
+                    store.append.assert_not_called()
+                else:
+                    store.append.assert_called_once_with(first)
+                self.assertEqual([e["event"] for e in events], ["replay", "activated"])
+                replay, active = events
+                self.assertEqual(active["revision"], 5)
+                for key in ("observation_id", "sequence", "revision"):
+                    self.assertEqual(replay[key], first[key])
+                self.assertIs(replay["committed"], True)
+                self.assertIs(replay["journal_acked"], True)
+                self.assertIs(replay["verified_only"], same)
+                self.assertEqual(replay["journal"]["pending"], 0)
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    report(replay, False)
+                self.assertIn("已确认原记录" if same else "已补交", out.getvalue())
+                if same:
+                    self.assertNotIn("已补交", out.getvalue())
+
+    def test_cold_verified_ack_failure_retains_confirmation_and_head(self):
+        first, _ = self.prepare_delivery()
+        with patch.object(journal.Journal, "ack", side_effect=journal.JournalError("journal_io")):
+            code, events, store = self.cold_start(True)
+        self.assertEqual(code, 1)
+        store.append.assert_not_called()
+        replay, error = events
+        self.assertEqual(replay["observation_id"], first["observation_id"])
+        self.assertIs(replay["committed"], True)
+        self.assertIs(replay["journal_acked"], False)
+        self.assertEqual(replay["journal"]["pending"], 1)
+        self.assertEqual((error["status"], error["possible_gap"]), ("JOURNAL_ERROR", True))
+        code, events, store = self.cold_start(True)
+        self.assertEqual(code, 0)
+        store.verify.assert_called_once_with(first)
+        store.append.assert_not_called()
+        self.assertEqual(events[-1]["journal"]["pending"], 0)
+
+    def test_cold_ack_and_stats_failure_still_reports_the_database_receipt(self):
+        first, _ = self.prepare_delivery()
+        with (patch.object(journal.Journal, "ack", side_effect=journal.JournalError("journal_io")),
+              patch.object(journal.Journal, "stats", side_effect=journal.JournalError("journal_busy"))):
+            code, events, store = self.cold_start(False)
+        store.append.assert_called_once_with(first)
+        self.assertEqual(code, 1)
+        replay, error = events
+        self.assertEqual(replay["observation_id"], first["observation_id"])
+        self.assertIs(replay["committed"], True)
+        self.assertIs(replay["journal_acked"], False)
+        self.assertNotIn("journal", replay)
+        self.assertEqual((error["reason"], error["possible_gap"]), ("journal_io", True))
+
+    def test_ambiguous_conflict_marker_never_certifies_a_complete_block(self):
+        _, before = self.prepare_delivery(conflict=True)
+        marker = Path(self.local["journal"]["path"] + "-blocked")
+        original = marker.read_text()
+        value = json.loads(original)
+        for invalid in (json.dumps(dict(value, sequence=True)), json.dumps(dict(value, sequence=1.0)),
+                        json.dumps(dict(value, format=3.0)), '{"sequence":2,' + original[1:],
+                        r'{"sequen\u0063e":1,' + original[1:], json.dumps(dict(value, extra=1)),
+                        json.dumps({k: v for k, v in value.items() if k != "attempt"})):
+            with self.subTest(invalid=invalid):
+                marker.write_text(invalid)
+                code, events, store = self.cold_start(False)
+                self.assertEqual(code, 1)
+                store.verify.assert_not_called()
+                store.append.assert_not_called()
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["status"], "JOURNAL_ERROR")
+                self.assertIs(events[0]["possible_gap"], True)
+                self.assertEqual(marker.read_text(), invalid)
+                q = journal.Journal(**self.local["journal"], probe_id="runtime-test")
+                try:
+                    self.assertEqual(q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall(), before)
+                    self.assertEqual(q._db.execute("SELECT expired,capacity FROM state").fetchone(), (0, 0))
+                    self.assertEqual(q.cursor, 2)
+                finally:
+                    q.close()
+        marker.write_text(original)
+        code, events, _ = self.cold_start(False)
+        self.assertEqual(code, 1)
+        self.assertEqual((events[0]["status"], events[0]["possible_gap"]), ("FAILED", False))
+
     def test_cold_accounting_failure_stops_new_revision_before_activation(self):
         import sqlite3
         from journal import Journal, JournalError
