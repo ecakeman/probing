@@ -311,6 +311,7 @@ class RuntimeTest(unittest.TestCase):
                 replay, = [e for e in events if e["event"] == "replay"]
                 for key in ("observation_id", "sequence", "revision"):
                     self.assertEqual(replay[key], initial[key])
+                self.assertEqual(replay["action"], "verified" if same else "resubmitted")
                 self.assertIs(replay["verified_only"], same)
                 self.assertIs(replay["committed"], True)
                 self.assertIs(replay["journal_acked"], True)
@@ -318,6 +319,70 @@ class RuntimeTest(unittest.TestCase):
                 with patch("sys.stdout", new_callable=io.StringIO) as out:
                     report(replay, False)
                 self.assertIn("已确认原记录" if same else "已补交", out.getvalue())
+
+    def test_first_write_of_a_row_queued_during_backoff_is_not_a_resubmission(self):
+        import asyncio
+
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.local["journal"]["path"] += "-next"
+                degraded, drained = asyncio.Event(), asyncio.Event()
+                writes, checks = [], []
+
+                def append(row):
+                    writes.append(row)
+                    if len(writes) == 1:
+                        raise storage.Unavailable()
+
+                def verify(row):
+                    checks.append(row)
+                    return same
+
+                def capture(event, as_json):
+                    report(event, as_json)
+                    if event["event"] == "recovery" and event["status"] == "DB_DEGRADED":
+                        degraded.set()
+                    if event["event"] == "replay" and event["sequence"] == 2:
+                        drained.set()
+
+                async def schedule(targets, emit, stop):
+                    await self.submit(emit, targets[0])
+                    await asyncio.wait_for(degraded.wait(), 3)
+                    await self.submit(emit, targets[0])
+                    await asyncio.wait_for(drained.wait(), 3)
+                    stop.set()
+
+                with patch("runtime.report", capture):
+                    code, events, _ = self.run_service(schedule, append, verify=verify)
+                self.assertEqual(code, 0)
+                a, b, first, second = [e for e in events if e["event"] in ("observation", "replay")]
+                self.assertEqual([e["sequence"] for e in (a, b, first, second)], [1, 2, 1, 2])
+                self.assertNotEqual(a["observation_id"], b["observation_id"])
+                self.assertEqual(checks, [writes[0]])
+                self.assertEqual([r["sequence"] for r in writes], [1, 2] if same else [1, 1, 2])
+                if not same:
+                    self.assertEqual(writes[0], writes[1])
+                for original, row, replay in ((a, writes[0], first), (b, writes[-1], second)):
+                    self.assertEqual(original["event"], "observation")
+                    self.assertIs(original["accepted_by_journal"], True)
+                    self.assertIs(original["committed"], False)
+                    self.assertEqual(original["database"], "DB_DEGRADED")
+                    self.assertEqual(len(row), 13)
+                    self.assertEqual(row, {key: original[key] for key in row})
+                    self.assertEqual(replay["event"], "replay")
+                    for key in ("observation_id", "sequence", "revision"):
+                        self.assertEqual(replay[key], original[key])
+                    self.assertIs(replay["committed"], True)
+                    self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(second["journal"]["pending"], 0)
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    report(second, False)
+                self.assertEqual(out.getvalue().splitlines()[0],
+                                 f"积压记录已首次写入 #2 配置版本 4 · {b['observation_id']}")
+                self.assertEqual(first["action"], "verified" if same else "resubmitted")
+                self.assertIs(first["verified_only"], same)
+                self.assertEqual(second["action"], "first_write")
+                self.assertIs(second["verified_only"], False)
 
     def test_indeterminate_delivery_during_backoff_stays_protected_past_ttl(self):
         import asyncio
@@ -394,7 +459,7 @@ class RuntimeTest(unittest.TestCase):
         with patch("sys.stdout", new_callable=io.StringIO) as output:
             for accepted in (True, False):
                 report(event | dict(accepted_by_journal=accepted), False)
-            report(event | dict(event="replay", revision=9), False)
+            report(event | dict(event="replay", revision=9, action="resubmitted"), False)
         for label in ("已入队", "拒绝入队", "容量拒收 1", "过期 3", "配置版本 9"):
             self.assertIn(label, output.getvalue())
 
@@ -611,6 +676,7 @@ class RuntimeTest(unittest.TestCase):
                     self.assertEqual(replay[key], first[key])
                 self.assertIs(replay["committed"], True)
                 self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(replay["action"], "verified" if same else "resubmitted")
                 self.assertIs(replay["verified_only"], same)
                 self.assertEqual(replay["journal"]["pending"], 0)
                 with patch("sys.stdout", new_callable=io.StringIO) as out:

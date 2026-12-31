@@ -553,6 +553,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
         for key in ("observation_id", "sequence", "revision"):
             self.assertEqual(replay[key], offline[key])
         self.assertIs(replay["committed"], True)
+        self.assertEqual(replay["action"], "resubmitted")
         self.assertIs(replay["verified_only"], False)
         self.assertIs(replay["journal_acked"], True)
         self.check_journal_stats(replay)

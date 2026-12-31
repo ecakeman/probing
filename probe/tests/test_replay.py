@@ -113,7 +113,11 @@ class ReplayTest(unittest.TestCase):
         self.assert_rows(sample)
         with closing(journal.Journal(**self.local)) as queue:
             self.assert_queue(queue, 1, sample, 1)
-            self.assertEqual(runtime.replay_one(queue, self.store, NOW), sample)
+            receipt = {}
+            with patch.object(self.store, "append", wraps=self.store.append) as append:
+                self.assertEqual(runtime.replay_one(queue, self.store, NOW, receipt=receipt), sample)
+                append.assert_not_called()
+            self.assertEqual(receipt["action"], "verified")
             self.assert_queue(queue, 0, None, 1)
             self.assertIsNone(runtime.replay_one(queue, self.store, NOW))
         self.assert_rows(sample)
@@ -163,10 +167,15 @@ class ReplayTest(unittest.TestCase):
         self.link.symlink_to(os.environ["PROBING_TEST_SOCKET"])
         with closing(journal.Journal(**self.local)) as queue:
             self.assert_queue(queue, 2, second, 3)
-            self.assertEqual(runtime.replay_one(queue, self.store, NOW), second)
-            self.assert_rows(first, second)
-            self.assert_queue(queue, 1, third, 3)
-            self.assertEqual(runtime.replay_one(queue, self.store, NOW), third)
+            retry, fresh = {}, {}
+            with patch.object(self.store, "verify", wraps=self.store.verify) as verify:
+                self.assertEqual(runtime.replay_one(queue, self.store, NOW, receipt=retry), second)
+                self.assertEqual(retry["action"], "resubmitted")
+                self.assert_rows(first, second)
+                self.assert_queue(queue, 1, third, 3)
+                self.assertEqual(runtime.replay_one(queue, self.store, NOW, receipt=fresh), third)
+                self.assertEqual(fresh["action"], "first_write")
+                verify.assert_called_once_with(second)
         with closing(journal.Journal(**self.local)) as queue:
             self.assert_queue(queue, 0, None, 3)
         self.assert_rows(first, second, third)

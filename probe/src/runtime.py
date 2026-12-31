@@ -81,9 +81,14 @@ def replay_one(journal, store, now_ms, pool=None, *, receipt=None):
         retain_head = False
         try:
             try:
-                verified = local(lambda: journal.needs_verification) and store.verify(sample)
-                if not verified:
+                # A queued row may be reaching MySQL for the first time, even
+                # if another row has already triggered recovery.
+                in_flight = local(lambda: journal.needs_verification)
+                if in_flight and store.verify(sample):
+                    action = "verified"
+                else:
                     store.append(sample)
+                    action = "resubmitted" if in_flight else "first_write"
             except storage.Conflict:
                 # A conflict is terminal evidence. Persist the exact head before
                 # releasing it so TTL, restart, or a new revision cannot bypass it.
@@ -101,7 +106,8 @@ def replay_one(journal, store, now_ms, pool=None, *, receipt=None):
             # A local ACK failure must not undo a known MySQL result. Publish
             # the receipt to the caller even when this function raises.
             if receipt is not None:
-                receipt.update(sample=sample, verified_only=verified, journal_acked=False)
+                receipt.update(sample=sample, action=action, verified_only=action == "verified",
+                               journal_acked=False)
             local(journal.ack, sample)
             if receipt is not None:
                 receipt["journal_acked"] = True
@@ -127,7 +133,8 @@ def replay_event(receipt, stats):
     sample = receipt["sample"]
     event = {"event": "replay", "observation_id": sample["observation_id"],
              "sequence": sample["sequence"], "revision": sample["revision"], "committed": True,
-             "verified_only": receipt["verified_only"], "journal_acked": receipt["journal_acked"]}
+             "action": receipt["action"], "verified_only": receipt["verified_only"],
+             "journal_acked": receipt["journal_acked"]}
     if stats is not None:
         event["journal"] = stats
     return event
@@ -148,7 +155,8 @@ def report(event, as_json):
               f"· {admission} · 积压 {pending} "
               f"· {event['observation_id']}", flush=True)
     elif event["event"] == "replay":
-        action = "已确认原记录" if event.get("verified_only") else "已补交"
+        action = {"verified": "已确认原记录", "first_write": "积压记录已首次写入",
+                  "resubmitted": "已补交"}[event["action"]]
         print(f"{action} #{event['sequence']} 配置版本 {event['revision']} · {event['observation_id']}", flush=True)
     elif event.get("possible_gap"):
         print(event["status"], event["reason"], "本机日志不可用，可能有数据缺口，已停止采样", flush=True)
