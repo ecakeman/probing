@@ -127,6 +127,7 @@ def exercise(repo):
          ("runtime", "http", "storage", "mysql"), "F-05,R-01"),
         ("P1-C", ("journal",), ("journal", "replay"), "F-05,R-01,R-02,G-05,G-06"),
         ("P1-D", ("health",), ("health",), "F-05,R-01,R-02,G-06"),
+        ("P1-E", ("https_provider",), ("https",), "F-05,R-01,R-02,G-06"),
     ):
         record = row.replace("P1-A", batch).replace("R-03", "R-03," + ids)
         files = [src / f"{name}.py" for name in modules]
@@ -178,6 +179,32 @@ def exercise(repo):
                 path.unlink()
             for path in files:
                 path.write_text("pass\n", encoding="utf-8")
+        if batch == "P1-E":
+            register.write_text(
+                prior_history + record.replace("P1-E", "P1-D") + record,
+                encoding="utf-8", newline="\n",
+            )
+            expect(prior_parent, snapshot(prior_parent), "Append one new sync row")
+            # The two E paths constrain additions. Existing Probe paths can
+            # change for integration, subject to review of the actual diff.
+            for module in ("capabilities", "config", "scheduler"):
+                existing = src / f"{module}.py"
+                with existing.open("a", encoding="utf-8") as f:
+                    f.write("# HTTPS integration fixture\n")
+            expect(parent, candidate(record))
+            with (src / "health.py").open("a", encoding="utf-8") as f:
+                f.write("# HTTPS health counters fixture\n")
+            expect(parent, candidate(record))
+            extra.write_text("pass\n", encoding="utf-8")
+            expect(parent, candidate(record), "Phase 0: only approved docs")
+            extra.unlink()
+            ci.write_text("changed\n", encoding="utf-8")
+            expect(parent, candidate(record), "Separate P1-E")
+            shutil.copyfile(ROOT / ".github/workflows/ci.yml", ci)
+            for path in previous_files:
+                path.unlink()
+            expect(parent, candidate(record), "P1-E cannot remove")
+            git("restore", "--source", valid_batch, "--staged", "--worktree", "--", "probe")
         prior_parent, prior_history = parent, history
         previous_batch, previous_files = batch, files
         parent, history = valid_batch, history + record
@@ -188,7 +215,8 @@ def exercise(repo):
     isolated.mkdir()
     (isolated / "test_probe.py").write_text("import unittest\nclass Test(unittest.TestCase):\n"
                                           "    def test_good(self): pass\n", encoding="utf-8")
-    for stage, name in (("P1-B", "mysql"), ("P1-C", "replay"), ("P1-D", "health")):
+    for stage, name in (("P1-B", "mysql"), ("P1-C", "replay"),
+                        ("P1-D", "health"), ("P1-E", "https")):
         empty = isolated / f"test_{name}.py"
         empty.write_text("pass\n", encoding="utf-8")
         run = subprocess.run([sys.executable, "-I", str(CHECK), "--unit"], cwd=repo, capture_output=True)
