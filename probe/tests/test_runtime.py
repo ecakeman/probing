@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from config import Rejected
 import journal
-from runtime import History, bindings, report, serve
+from runtime import History, bindings, now_ms, report, serve
 import storage
 
 
@@ -528,6 +528,149 @@ class RuntimeTest(unittest.TestCase):
                     self.assertIn("本次未确认 · 拒绝入队", events[4])
                     self.assertTrue(events[7].startswith("Probe STOPPING"))
                     self.assertTrue(events[7].endswith("退避(ms) 0"))
+
+    def test_stop_drains_finished_checks_and_skips_waiting_for_output(self):
+        import asyncio
+        import threading
+        from scheduler import run
+
+        for doc in (self.policy, self.candidate, self.local):
+            doc["targets"] = [doc["targets"][0] | dict(target_id=str(i)) for i in range(6)]
+        entered, release = threading.Event(), threading.Event()
+        finish = asyncio.Event()
+        checked = []
+        admitted = []
+        real_put = journal.Journal.put
+
+        async def check(target):
+            await finish.wait()
+            checked.append(target["target_id"])
+            return dict(status="HEALTHY", reason="http_ok", http_status=200, duration_ms=1)
+
+        def put(queue, row, now):
+            if not admitted:
+                entered.set()
+                self.assertTrue(release.wait(3))
+            self.assertTrue(real_put(queue, row, now))
+            admitted.append(row)
+            return True
+
+        async def schedule(targets, emit, stop, *, health):
+            task = asyncio.create_task(run(targets, emit, stop, health=health))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                finish.set()
+                async with asyncio.timeout(1):
+                    while health.in_flight:
+                        await asyncio.sleep(0)
+                self.assertEqual((health.skipped, len(checked), len(admitted)), (2, 4, 0))
+            finally:
+                stop.set()
+                release.set()
+                await asyncio.wait_for(task, 2)
+
+        with (patch("http_provider.check", check), patch.object(journal.Journal, "put", put)):
+            code, events, audit = self.run_service(schedule, self.fail)
+        self.assertEqual((code, audit), (0, ""))
+        self.assertEqual(checked, ["0", "1", "2", "3"])
+        self.assertEqual([s["target_id"] for s in admitted], ["4", "5", *checked])
+        self.assertEqual([s["sequence"] for s in admitted], list(range(1, 7)))
+        self.assertEqual(len({s["observation_id"] for s in admitted}), 6)
+        self.assertEqual([s["reason"] for s in admitted], ["concurrency_limit"] * 2 + ["http_ok"] * 4)
+        with closing(journal.Journal(**self.local["journal"], probe_id="runtime-test")) as queue:
+            self.assertEqual(queue._db.execute("SELECT seq, id FROM queue ORDER BY seq").fetchall(),
+                             [(s["sequence"], s["observation_id"]) for s in admitted])
+        for row, event in zip(admitted, events[1:], strict=True):
+            self.assertEqual(row, {key: event[key] for key in row})
+            self.assertIs(event["accepted_by_journal"], True)
+            self.assertIs(event["committed"], False)
+            h = event["health"]
+            self.assertEqual((h["phase"], h["in_flight"], h["skipped_count"]), ("STOPPING", 0, 2))
+
+    def test_stats_failure_after_admission_keeps_the_first_stopping_observation(self):
+        import asyncio
+        import sqlite3
+        import threading
+        from uuid import uuid4
+
+        real_put = journal.Journal.put
+        for full in (False, True):
+            for as_json in (False, True):
+                with self.subTest(full=full, as_json=as_json):
+                    self.args.json = as_json
+                    self.local["journal"]["path"] += "-next"
+                    with closing(journal.Journal(**self.local["journal"], probe_id="runtime-test")) as queue:
+                        for seq in range(1, 501):
+                            row = dict(sequence=seq, observation_id=str(uuid4()), probe_id="runtime-test",
+                                       target_id="api", service_id="billing", revision=4, stale_ms=2000,
+                                       status="HEALTHY", reason="http_ok", http_status=200, duration_ms=1,
+                                       planned_ms=1000, observed_ms=1001)
+                            if not queue.put(row, now_ms()) or not full:
+                                break
+                        self.assertEqual(queue.stats(now_ms())["capacity_count"], int(full))
+
+                    degraded = asyncio.Event()
+                    entered, release = threading.Event(), threading.Event()
+                    attempted = []
+
+                    def deny_stats(action, table, column, *args):
+                        if action == sqlite3.SQLITE_READ and (table, column) == ("state", "pending"):
+                            return sqlite3.SQLITE_DENY
+                        return sqlite3.SQLITE_OK
+
+                    def put(queue, sample, now):
+                        entered.set()
+                        self.assertTrue(release.wait(3))
+                        accepted = real_put(queue, sample, now)
+                        self.assertIs(accepted, not full)
+                        attempted.append(sample)
+                        queue._db.set_authorizer(deny_stats)
+                        return accepted
+
+                    def capture(event, mode):
+                        report(event, mode)
+                        if event.get("status") == "DB_DEGRADED":
+                            degraded.set()
+
+                    async def schedule(targets, emit, stop, *, health):
+                        await asyncio.wait_for(degraded.wait(), 2)
+                        task = asyncio.create_task(self.submit(emit, targets[0]))
+                        try:
+                            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                            stop.set()
+                        finally:
+                            release.set()
+                            await task
+
+                    with patch("runtime.report", capture), patch.object(journal.Journal, "put", put):
+                        code, events, audit = self.run_service(schedule, storage.Unavailable())
+                    self.assertEqual((code, audit), (1, ""))
+                    sample, = attempted
+                    if as_json:
+                        self.assertEqual(len(events), 4)
+                        first, error = events[-2:]
+                        self.assertEqual(sample, {k: first[k] for k in sample})
+                        self.assertIs(first["accepted_by_journal"], not full)
+                        self.assertIs(first["committed"], False)
+                        self.assertIsNone(first["unconfirmed"])
+                        self.assertNotIn("journal", first)
+                        self.assertEqual((first["health"]["phase"], first["health"]["retry_ms"]), ("STOPPING", 0))
+                        self.assertEqual((error["status"], error["reason"]), ("JOURNAL_ERROR", "journal_io"))
+                        self.assertIs(error["possible_gap"], True)
+                        self.assertEqual(error["health"]["phase"], "FAILED")
+                    else:
+                        lines = [line for line in events if sample["observation_id"] in line]
+                        self.assertEqual(len(lines), 1)
+                        self.assertIn(f"api #{seq + 1} HEALTHY", lines[0])
+                        self.assertIn("配置版本 4", lines[0])
+                        self.assertIn("拒绝入队" if full else "已入队", lines[0])
+                        self.assertIn("本次未确认", lines[0])
+                        self.assertIn("积压 未知", lines[0])
+                        self.assertTrue(events[-3].startswith("Probe STOPPING"))
+                        self.assertTrue(events[-3].endswith("退避(ms) 0"))
+                        self.assertIn("JOURNAL_ERROR journal_io", events[-2])
+                        self.assertIn("可能有数据缺口", events[-2])
+                        self.assertTrue(events[-1].startswith("Probe FAILED"))
 
     def test_cancel_during_journal_write_reports_the_admission(self):
         import asyncio

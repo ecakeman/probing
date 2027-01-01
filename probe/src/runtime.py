@@ -170,6 +170,8 @@ def report(event, as_json):
         detail = ""
         if event.get("delivery", {}).get("action") == "written":
             detail = f"· 已提交 配置版本 {event['revision']} "
+        elif event["unconfirmed"] is None:
+            detail = f"· 配置版本 {event['revision']} "
         print(f"{event['target_id']} #{event['sequence']} {event['status']} ({event['reason']}) "
               f"· 最近有效 {event['last_valid_status'] or '未知'} · {event['freshness']} "
               f"· 最近成功时间(ms) {event['last_success_ms']} "
@@ -290,9 +292,13 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
         async with display:
             accepted = await loop.run_in_executor(pool, journal.put, sample, now_ms())
             if failures or not accepted or len(waiting) >= len(histories):
-                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
-                flush_waiting(stats)
-                observation(sample, stats, queued=accepted)
+                stats = None
+                try:
+                    stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                finally:
+                    # A failed stats read cannot undo the known put result.
+                    flush_waiting(stats)
+                    observation(sample, stats, queued=accepted)
             else:
                 waiting[sample["sequence"]] = sample
             wake.set()

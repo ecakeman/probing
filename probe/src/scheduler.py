@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections import deque
 from itertools import count
 
 import http_provider
@@ -43,6 +44,7 @@ async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
     jobs = {}
     outstanding = [0] * len(targets)
     output = asyncio.Lock()
+    ready = deque()
 
     async def observe(index, planned_ms, skip_reason):
         if stop.is_set():
@@ -65,11 +67,13 @@ async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
                       "http_status": None, "duration_ms": 0}
         # Capture completion before a slow DB writer can delay this result.
         result = {**result, "observed_ms": time.time_ns() // 1_000_000}
-        # The sink can assign probe-wide sequences without concurrent writes.
+        # Keep completed results in FIFO order even if the lock wait is cancelled.
+        # Each still occupies one of the target's outstanding jobs.
+        ready.append((target, planned_ms, result))
         async with output:
             if not stop.is_set():
                 try:
-                    await emit(target, planned_ms, result)
+                    await emit(*ready.popleft())
                 except Exception:
                     # Close admission before another task takes the output lock.
                     stop.set()
@@ -133,3 +137,15 @@ async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
         for task in remaining:
             if not task.cancelled():
                 task.result()
+
+    # Only a clean stop reaches here. Give each completed result the same
+    # cancellation contract as the active writer: start admission, then
+    # cancel at the first suspension. The journal finishes its local work
+    # in finally, while a stalled sink cannot hold shutdown indefinitely.
+    loop = asyncio.get_running_loop()
+    while ready:
+        writer = asyncio.create_task(emit(*ready.popleft()))
+        loop.call_soon(writer.cancel)
+        await asyncio.gather(writer, return_exceptions=True)
+        if not writer.cancelled():
+            writer.result()
