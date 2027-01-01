@@ -1,4 +1,4 @@
-"""P1-B/C acceptance against the CI zipapp and isolated MySQL, without Client."""
+"""P1-B/C/D acceptance against the CI zipapp and isolated MySQL, without Client."""
 
 import json
 import os
@@ -295,6 +295,12 @@ class MySQLAcceptanceTest(unittest.TestCase):
         event = proc.next_event(time.monotonic() + 4)
         self.assertEqual(event.get("event"), "activated")
         self.assertEqual(event.get("revision"), 7)
+        self.check_journal_stats(event)
+        health = event["health"]
+        self.assertEqual((health["phase"], health["active_revision"], health["database"]), ("RUNNING", 7, "OK"))
+        for field in ("in_flight", "peak_in_flight", "timeout_count", "skipped_count", "db_retry_count", "retry_ms"):
+            self.assertEqual(health[field], 0, field)
+        self.prev_health = health
         proc.activation_sequence = event.get("sequence")
         digest = event.get("config_hash")
         self.assertIsInstance(digest, str)
@@ -307,15 +313,28 @@ class MySQLAcceptanceTest(unittest.TestCase):
             deadline = min(self.deadline, time.monotonic() + 4)
         while True:
             event = proc.next_event(deadline)
+            health = event["health"]
+            for field in ("cpu_ms", "uptime_ms", "peak_rss_kib", "timeout_count", "db_retry_count"):
+                self.assertGreaterEqual(health[field], self.prev_health[field], field)
+            self.prev_health = health
             if event.get("event") == "replay":
                 self.assertIs(event.get("committed"), True)
+                self.assertEqual((health["database"], health["retry_ms"]), ("OK", 0))
                 self.check_journal_stats(event)
                 continue  # Replay reports are not new observations or proof of a commit.
             if event.get("event") == "recovery":
                 self.assertIn(event.get("status"), ("OK", "DB_DEGRADED"))
+                self.assertEqual(health["database"], event["status"])
+                if "retry_ms" in event:
+                    self.assertEqual(event["retry_ms"], health["retry_ms"])
+                    self.assertTrue(250 <= health["retry_ms"] <= 16_000)
                 self.check_journal_stats(event)
                 continue
             self.assertEqual(event.get("event"), "observation")
+            self.assertEqual(health["database"], event["database"])
+            self.assertEqual((health["peak_in_flight"], health["skipped_count"]), (1, 0))
+            if event["reason"] == "timeout":
+                self.assertGreater(health["timeout_count"], 0)
             self.assertIs(event.get("accepted_by_journal"), True)
             self.assertTrue(set(FIELDS).issubset(event))
             self.assertIs(type(event["planned_ms"]), int)
@@ -391,8 +410,17 @@ class MySQLAcceptanceTest(unittest.TestCase):
         return event
 
     def check_journal_stats(self, event):
+        health = event["health"]
+        self.assertGreater(health["peak_rss_kib"], 0)
+        self.assertGreaterEqual(health["cpu_ms"], 0)
+        self.assertEqual(health["concurrency_limit"], 4)
+        self.assertTrue(0 <= health["in_flight"] <= health["peak_in_flight"])
         stats = event.get("journal")
         self.assertIsInstance(stats, dict)
+        self.assertEqual(stats["ttl_ms"], self.journal["ttl_ms"])
+        self.assertEqual(stats["limit_bytes"], self.journal["max_bytes"])
+        self.assertTrue(0 < stats["file_bytes"] <= stats["limit_bytes"])
+        self.assertGreaterEqual(stats["rollback_bytes"], 0)
         self.assertTrue({"pending", "gap_count", "oldest_age_ms", "last_gap"} <= stats.keys())
         self.assertIs(type(stats["pending"]), int)
         self.assertGreaterEqual(stats["pending"], 0)
@@ -479,11 +507,74 @@ class MySQLAcceptanceTest(unittest.TestCase):
         for initialize in (False, True):
             with self.subTest(initialize=initialize):
                 proc = self.start(initialize=initialize)
-                self.assertEqual(proc.next_event(time.monotonic() + 4),
-                                 {"event": "startup", "status": "DB_DEGRADED", "activated": None})
+                event = proc.next_event(time.monotonic() + 4)
+                self.assertEqual(event.pop("health")["database"], "DB_DEGRADED")
+                self.assertEqual(event, {"event": "startup", "status": "DB_DEGRADED", "activated": None})
                 proc.finish(1)
                 self.assertFalse(proc.events, "Startup outage emitted extra events")
                 self.assertEqual(self.server.requests, [], "Probe sampled before activation")
+
+    def test_sigterm_after_claim_preserves_known_database_unless_connect_fails(self):
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import journal
+        import runtime
+        import storage
+
+        claim, close = journal.Journal.claim, storage.Store.close
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        args = SimpleNamespace(config=self.config, policy=[self.policy], local=[self.local],
+                               init_db=True, json=True)
+        for offline, expected in ((False, "OK"), (True, "DB_DEGRADED")):
+            with self.subTest(offline=offline):
+                local = json.loads(self.local.read_text())
+                local["probe_id"] = "stop-" + uuid4().hex
+                local["journal"]["path"] = str(self.root / (expected + ".db"))
+                self.local.write_text(json.dumps(local))
+                self.write_config(7)
+                closed = threading.Event()
+
+                def interrupt(queue, now):
+                    sample = claim(queue, now)
+                    if sample:
+                        if offline:
+                            self.link.unlink()
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        self.assertTrue(closed.wait(2))
+                    return sample
+
+                def shutdown(store):
+                    close(store)
+                    closed.set()
+
+                with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD=PASSWORD),
+                      patch.object(journal.Journal, "claim", interrupt),
+                      patch.object(storage.Store, "close", shutdown),
+                      patch("sys.stdout", new_callable=io.StringIO) as out):
+                    self.assertEqual(runtime.serve(args), 0)
+                active, row = map(json.loads, out.getvalue().splitlines())
+                self.assertEqual(active["health"]["database"], "OK")
+                self.assertEqual((row["database"], row["health"]["database"]), (expected, expected))
+                self.assertEqual(row["health"]["phase"], "STOPPING")
+                self.assertEqual((row["health"]["retry_ms"], row["health"]["db_retry_count"]), (0, 0))
+                self.assertEqual((row["status"], row["committed"], row["unconfirmed"]), ("HEALTHY", False, 1))
+                self.check_durable(row, count=0)
+                if offline:
+                    self.link.symlink_to(self.socket)
+                # A stale revision prevents new sampling after cold reconciliation.
+                self.write_config(6)
+                restarted = self.start()
+                restarted.finish(2)
+                replay, rejection = restarted.history
+                self.assertEqual(rejection["code"], "stale_revision")
+                self.assertEqual(replay["observation_id"], row["observation_id"])
+                self.assertEqual(replay["action"], "resubmitted")
+                self.assertTrue(replay["journal_acked"])
+                self.assertEqual(replay["journal"]["pending"], 0)
+                self.check_durable(row, count=1)
 
     def test_real_http_mysql_restart_rejection_and_outage(self):
         proc = self.start(initialize=True)
@@ -526,6 +617,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
         online = self.observation(proc, self.server.switch(200), 200, "HEALTHY", "DB_DEGRADED")
         self.link.symlink_to(self.socket)
         self.wait_for_recovery(proc, online)
+        self.assertEqual((self.prev_health["database"], self.prev_health["retry_ms"]), ("OK", 0))
+        self.assertGreater(self.prev_health["db_retry_count"], 0)
         self.stop_and_check_drained(proc)
 
         # Verify online recovery on disk before a different process can drain it.
@@ -556,6 +649,8 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.assertEqual(replay["action"], "resubmitted")
         self.assertIs(replay["verified_only"], False)
         self.assertIs(replay["journal_acked"], True)
+        self.assertEqual(replay["delivery"]["action"], "submitted")
+        self.assertEqual(replay["health"]["db_retry_count"], 0)
         self.check_journal_stats(replay)
         self.assertEqual(self.activate(proc), digest)
         deadline = min(self.deadline, time.monotonic() + 4)

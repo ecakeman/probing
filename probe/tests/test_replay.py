@@ -149,6 +149,28 @@ class ReplayTest(unittest.TestCase):
             self.assert_queue(queue, 0, None, 1)
         self.assert_rows(sample)
 
+    def test_local_close_after_empty_verification_is_not_a_retry_or_recovery(self):
+        sample = self.sample(1)
+        health = runtime.Health(4)
+        verify = self.store.verify
+
+        def stop_after_read(row):
+            found = verify(row)
+            self.store.close()
+            return found
+
+        with closing(journal.Journal(**self.local)) as queue:
+            self.assertTrue(queue.put(sample, NOW))
+            self.link.unlink()
+            with self.assertRaises(storage.Unavailable):
+                runtime.replay_one(queue, self.store, NOW, notify=health.database_reply)
+            self.assertEqual(health.database, "DB_DEGRADED")
+            self.link.symlink_to(os.environ["PROBING_TEST_SOCKET"])
+            with patch.object(self.store, "verify", stop_after_read), self.assertRaises(storage.Unavailable):
+                runtime.replay_one(queue, self.store, NOW, notify=health.database_reply)
+            self.assertEqual((health.database, health.retries), ("DB_DEGRADED", 0))
+            self.assert_queue(queue, 1, sample, 1)
+
     def test_disconnect_mid_replay_resumes_at_first_unconfirmed_sample(self):
         first = self.sample(1)
         second = self.sample(2, status="UNAVAILABLE", reason="timeout", http_status=None)

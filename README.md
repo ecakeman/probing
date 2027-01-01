@@ -73,6 +73,12 @@ python3.12 -I -B probe/src run candidate.json --policy policy.json --local local
 
 同一 observation ID 或 Probe/序号出现异内容时会审计 ID 与序号并持久阻断队首；阻断表行与受保护的 `recovery.db-blocked` 旁文件必须逐项一致并共同指向真实队首，任一缺失、截断或不一致都按 `JOURNAL_ERROR` 失败关闭。阻断标记写入失败也必须保留现场并报错。阻断项不会因 TTL、停机、重启或换 revision 被清理，也不会让后续队列项绕过。出现 `blocked_observation_conflict`/`JOURNAL_ERROR` 后停止并非零退出，人工核对原 Probe、MySQL 两侧唯一键、日志主旁文件、阻断旁文件、游标与缺口；只有确认原行已提交或同内容幂等后，才能按受控流程清除阻断。
 
+### 在本机排查采样延迟
+
+每条 `run` 事件都带有输出时刻的 `health`。目标返回 200 时，即使数据库断开，也能同时看到 `HEALTHY` 和 `DB_DEGRADED`。看 `retry_ms` 了解本轮退避，恢复后对照进程累计重试 `db_retry_count` 和积压 `journal.pending`。主文件到达 `limit_bytes` 后仍可能复用空闲页，实际拒收看 `capacity_count`。
+
+比较 `in_flight`、`peak_in_flight` 和 `concurrency_limit`，查看超时 `timeout_count` 和并发满跳过 `skipped_count` 是否增长。同目标忙单列为 `target_busy`。`cpu_ms` 是进程累计 CPU 毫秒，`peak_rss_kib` 是峰值驻留内存 KiB。读数不可用时文本显示“未知”，JSON 为 `null`。详见[产品研究 §10.2](research/PROBING_PRODUCT_RESEARCH.md)。
+
 | 按顺序阅读 | 用它回答什么 |
 | --- | --- |
 | [决策登记表](research/PROBING_DECISION_REGISTER.md) | 哪些决定已冻结？本次修改依据什么？如何同步维护？ |

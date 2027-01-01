@@ -563,6 +563,27 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 
 规则和实现分层预验。规则层只验证文件、依赖和拒绝用例；实现层再从真实归档验证运行数据、断库与恢复，记录负载和容量证据。测试环境的资源读数不能当作生产配额或正常阈值。
 
+前台 `run` 在每条运行事件上附加 `health`，默认文本同步展示。快照取自输出时刻，只在本机可见。配置摘要、13 个观测字段、MySQL 表及恢复日志格式沿用 §10.1。
+
+| 字段 | 统计口径 |
+|---|---|
+| `phase`、`active_revision` | 冷启动核账时为 STARTING，活动版本未知。MySQL 确认激活后记录版本，恢复历史后进入 RUNNING。停机与入队交错时首条收尾事件即为 STOPPING。启动断库或本机日志故障的终报为 FAILED。 |
+| `uptime_ms`、`cpu_ms`、`peak_rss_kib` | 从本轮服务准备启动起按单调时钟计算的毫秒数，进程启动以来累计的用户态和内核态 CPU 毫秒数，以及 Linux 进程峰值驻留内存 KiB。资源或文件大小读取失败时，对应读数为 JSON null、文本“未知”，实测零显示 0。 |
+| `in_flight`、`peak_in_flight`、`concurrency_limit` | 正在执行的 HTTP 检查数、本次运行峰值、并发上限（4）。检查结束或取消即释放，等待写入不占用 GET 名额。 |
+| `timeout_count`、`skipped_count` | 本次运行按检查结束或跳过时刻累计。仅计检查超时和 `concurrency_limit` 跳过。目标忙优先，`target_busy`、未完成即取消的检查和跨过的节拍均不计入。 |
+| `database`、`retry_ms` | 已知 MySQL 状态 NOT_CHECKED、OK 或 DB_DEGRADED。本机取消等待时保留最近已知状态，观测与健康快照一致。实际连接或数据库操作失败仍报 DB_DEGRADED。读到对端关闭或写入失败后才收到停机信号，须保留该失败。本轮选定的退避毫秒数上限 16,000，下一轮开始或停机即归零。 |
+| `db_retry_count` | 进程启动时为 0。同一原件在本进程第一次写入（含重启后重提旧件）不加计，此后每次实际重提收到成功或失败结果均加 1。成功或换件保留累计值。只读核对、退避、空队、本机取消及本机 ACK 不增加计数。 |
+
+随原单写者统计输出的 `journal` 增列 SQLite 主文件长度 `file_bytes`、按整页向下取整的上限 `limit_bytes`、回滚文件当前长度 `rollback_bytes`（缺文件为 0），单位均为字节。`ttl_ms` 是从入队算起的保留毫秒数。主文件达到上限后仍能复用空闲页，实际拒收看 `capacity_count`。重启保留积压与缺口。
+
+停机时停止新调度并取消未完成的 GET。已经检查完成或判定跳过、仍在等候串行输出的结果，按原完成顺序逐件收尾，保留观测时间。待处理量受 §10.1 每目标三项的限制。日志可写时每件都要编号并给出入队或拒收结果，单独的统计拒读仍须完成其余各件。日志写入（含 ACK、过期清理）故障时立即停止后续写入，保留已完成的入队、拒收和数据库确认事实。尚未开始写入的结果计入可能缺口，不能算作容量拒收。
+
+入队或拒收已确定，随后统计读取失败时，仍逐件显示 ID、序号、版本、接收结果与未确认状态。文本积压显示“未知”，JSON 省略 `journal` 并给出 `unconfirmed=null`。已置停时从首条收尾事件开始显示 STOPPING、退避 0，随后报告日志故障并非零退出。
+
+沿用 §10.1 的逐件回执。每条 `replay` 附加 `delivery`，含原 ID、序号、版本、确认结果及动作。顶层 `action` 的 `verified`、`first_write`、`resubmitted` 分别对应 `delivery.action` 的 `verified`、`written`、`submitted`。只读核对原件才有 `verified_only=true`。冷启动在新配置激活前报告一次，后续配置拒绝保留原件回执、拒绝原因及退出码 2。
+
+已提交而本机 ACK 失败时，对应的 `replay` 或新样本 `observation` 报 `committed=true`、`journal_acked=false`、`health.database=OK` 和 `delivery.ack_failed=true`。新样本直接首写的文本在对应观测行标明已提交和版本，紧接 ACK 未确认提示。统计同时失败时省略日志读数、积压未知。其余未交付样本各自报未确认。`recovery` 终报保留首错、JOURNAL_ERROR 和可能缺口，非零退出并按 §10.1 保全现场。
+
 ### Phase 2：与 Client 的客户网内协议
 
 输出：一次性配对、身份证书和吊销；能力发现；ConfigRevision validate/stage/activate；受权限控制的 Client API；v1 Client 通过 SSH `-L` 查看 Probe health、Episodes、reports 并提交操作，LAN/VPN TLS 作为后续替代 transport；配置 revision/hash ACK、游标分页、并发配置写入和重连恢复测试。Phase 2 使用明确标注的样例验证 Episode 与报告接口，Phase 3 验真实数据链路。Observation、state、Episode、diagnosis 不经 Client 转发。
@@ -593,6 +614,8 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 
 ### 11.1 功能与数据
 
+- [ ] P1-D 在健康回环目标上对照断库、重启和恢复，按双键核对原 13 字段。文本与 JSON 逐件区分只读确认、积压首次写入、补交和未确认。多件等候输出或入队未返回时置停，逐件核对编号和首条收尾输出，覆盖已入队和已拒收后统计拒读。队首受保护后发 SIGTERM，对照本机取消、已降级、连接失败，以及读写已失败但尚未上报时置停，核对已知状态、未确认、重试、退避与重启核账。MySQL 确认后本机 ACK 失败仍报告原件、版本、动作、数据库事实、重试数及日志告警，核对停写、首错和唯一终报。
+
 - [ ] 目标仓库从空白初始化，不包含 Alert 复制过来的代码或 schema。
 - [ ] Probe 可独立安装和卸载；用户能看到 Probe 自身版本、能力、活动 revision 和状态。
 - [ ] Client 创建的 Target/ConfigRevision 经 Probe 验证后才激活，拒绝能力不匹配和旧 revision；Probe owns active config/runtime state。
@@ -606,6 +629,8 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 - [ ] F-10：两流程各测开/关 × 专项模型有/无，共 16 种组合。分别核对任务、网络调用和写入；互不代替。缺配置、关闭、无命中和模型异常有不同原因，主诊断、原始记录与通知不受影响。
 
 ### 11.2 安全与性能
+
+- [ ] P1-D 对照单位、周期、未知与实测零，按实际负载核查在途峰值、超时、满槽跳过、积压及容量拒收。A 退避期间入队的 B 在 A 核清或补交后只首写一次，沿用累计重试数。展示不额外触发业务查写、日志统计或过期清理。
 
 - [ ] 无 enrollment 或已吊销 Probe 无法注册、配置或写入。
 - [ ] 任意 URL、DNS rebind、跨 origin redirect、过宽 CIDR、超长响应、无界日志/事件被拒绝或限额。
