@@ -54,6 +54,18 @@ class RuntimeTest(unittest.TestCase):
         self.candidate["targets"][0]["interval_ms"] += 1
         self.assertNotEqual(bindings(*self.save())[1], digest)
 
+    def test_https_binding_keeps_loopback_authority_outside_candidate(self):
+        self.policy["targets"][0]["provider"] = "https"
+        self.candidate["targets"][0]["provider"] = "https"
+        config, digest, _, _ = bindings(*self.save())
+        self.assertEqual(config["targets"][0]["provider"], "https")
+        self.assertEqual(config["targets"][0]["port"], self.endpoint["port"])
+        self.assertNotIn("trust_root", config["targets"][0])
+        self.local["targets"][0]["trust_root"] = "/candidate/ca.pem"
+        with self.assertRaises(Rejected):
+            bindings(*self.save())
+        self.assertEqual(len(digest), 64)
+
     def test_invalid_bindings_fail_before_database_or_http(self):
         with patch("storage.Store") as store, patch("http_provider.check") as check:
             for mutation in ({"path": "http://invalid/"}, {"path": "//host"}, {"path": "/../a"},

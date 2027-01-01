@@ -2,7 +2,7 @@
 
 VERSION = "0.2.0-dev"
 SCHEMA_VERSION = 1
-VALIDATORS = ("http",)
+VALIDATORS = ("http", "https")
 DEPENDENCIES = ("mysql", "smtp")
 MAX_INPUT = 64 * 1024
 MAX_TARGETS = 64
@@ -18,7 +18,7 @@ def capabilities():
         "schema_version": SCHEMA_VERSION,
         "offline": True,
         "validation_providers": list(VALIDATORS),
-        "sampling_providers": ["http"],
+        "sampling_providers": ["http", "https"],
         "sampling_scope": "loopback_only",
         "limits": {
             "input_bytes": MAX_INPUT,

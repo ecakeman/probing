@@ -196,7 +196,7 @@ Probe 把 Episode、代次、输入范围和观测引用固定为一次诊断输
 | 概念 | 最小信息 | 所有权/不变量 |
 |---|---|---|
 | ProbeInstallation | probe_id、OS/arch、Probe 版本、协议版本、capability digest、证书指纹、last_seen、status | 客户在 Client 配对；Probe 本身负责身份与运行时自检。网络正文中的自报 ID 不能代替证书身份；撤销后拒绝新操作。 |
-| Target | 稳定 target_id、Service 归属、Provider/type、目标 selector、允许网络范围、timeout/interval、凭据引用、证据字节预算 | 客户通过 Client 配置，Probe 验证并按已激活 revision 执行；每次使用都按 allowlist 授权，不接受请求临时扩大范围。 |
+| Target | 稳定 target_id、Service 归属、Provider/type、目标 selector、允许网络范围、timeout/interval、凭据引用、证据字节预算 | 客户通过 Client 配置，Probe 验证并按已激活 revision 执行；每次使用都按 allowlist 授权，不接受请求临时扩大范围。P1-E 的 HTTPS 仍固定连接 127.0.0.1，信任根来自 Probe 主机而非候选输入。 |
 | ConfigRevision | revision、规范化配置 hash、Probe capability 版本、创建/激活时间 | Client 提交；Probe validate/stage/activate 并 ACK 同 revision/hash。MySQL 保存审计记录，Probe 保存可恢复的 active/last-known-good state；旧 revision 不覆盖新 revision。 |
 | Observation | observation_id、probe_id、单调 sequence、target_id、revision、planned/observed time、status、metric/evidence 摘要、error class | MySQL 是业务权威；不可变或通过新事件修正。重复写入幂等，乱序不得倒退状态，缺号可见。 |
 | ProbeStatus | lifecycle 状态、last contact、last successful check、active revision、resource/queue counters | 与业务 Target 健康分开。Probe 的 OFFLINE 绝不等于目标 UNHEALTHY。 |
@@ -209,7 +209,7 @@ Probe 把 Episode、代次、输入范围和观测引用固定为一次诊断输
 
 建议业务层只把一次有效的、按规则完成的检查分类为 HEALTHY 或 UNHEALTHY。另外至少区分：
 
-- **UNAVAILABLE**：Probe/Provider/数据库/到 Target 的网络或目标授权/超时造成本次无法确定；保留前一权威状态并标出采样缺失。Client API 登录失败单独显示为控制面 `AUTH_FAILED`，不参与 Target health。
+- **UNAVAILABLE**：Probe/Provider/数据库/到 Target 的网络或目标授权/超时造成本次无法确定；HTTPS 的证书链、IP 身份、握手或正常 TLS close 失败也归此类；保留前一权威状态并标出采样缺失。Client API 登录失败单独显示为控制面 `AUTH_FAILED`，不参与 Target health。
 - **STALE**：最近一次 Observation 超过目标策略的新鲜度阈值；是数据新鲜度，不是假造一次探测失败。
 - **SKIPPED**：按策略、维护窗口、能力不匹配或预算保护未运行；带清晰原因。
 
@@ -291,7 +291,7 @@ SMTP relay 对 DATA 返回成功只代表该 SMTP server 接受责任并将尝�
 | 更新服务或镜像被攻破 | 签名元数据、hash/size、密钥分权/轮换、过期/回滚防护、可撤回版本、下载后本地验签；Feed 不向 Probe 下业务命令。 |
 | Client 断线、DB 不可达或 SMTP 失败被误判为目标故障 | 独立 Client connection、Probe、DB、SMTP health；记录 sequence/freshness；分别显示 DISCONNECTED/DEGRADED/UNAVAILABLE，不改写 Target 健康状态。 |
 
-HTTP/TLS 证书验证默认开启。跳过验证若作为兼容能力存在，应为显式、审计、限 Target 的例外，不能成为默认值。私有 IP 作为用户的内部监控目标本来可能合法，因此不应简单拒绝所有 private CIDR；正确的边界是已批准 Target、确切 egress scope、解析/重定向的逐跳验证和敏感基础设施显式授权。
+HTTP/TLS 证书验证默认开启。P1-E 的固定回环 HTTPS 使用 Probe 主机信任库并验证 127.0.0.1 IP 身份；候选不能更换信任根或关闭校验。该 Provider 的连接、握手、请求、响应读取和正常 TLS close 共用目标总时限，期限耗尽记 UNAVAILABLE 并保留最近有效状态。跳过验证若作为兼容能力存在，应为显式、审计、限 Target 的例外，不能成为默认值。私有 IP 作为用户的内部监控目标本来可能合法，因此不应简单拒绝所有 private CIDR；正确的边界是已批准 Target、确切 egress scope、解析/重定向的逐跳验证和敏感基础设施显式授权。
 
 ### 7.2 最小权限运行
 
@@ -569,8 +569,8 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 |---|---|
 | `phase`、`active_revision` | 冷启动核账时为 STARTING，活动版本未知。MySQL 确认激活后记录版本，恢复历史后进入 RUNNING。停机与入队交错时首条收尾事件即为 STOPPING。启动断库或本机日志故障的终报为 FAILED。 |
 | `uptime_ms`、`cpu_ms`、`peak_rss_kib` | 从本轮服务准备启动起按单调时钟计算的毫秒数，进程启动以来累计的用户态和内核态 CPU 毫秒数，以及 Linux 进程峰值驻留内存 KiB。资源或文件大小读取失败时，对应读数为 JSON null、文本“未知”，实测零显示 0。 |
-| `in_flight`、`peak_in_flight`、`concurrency_limit` | 正在执行的 HTTP 检查数、本次运行峰值、并发上限（4）。检查结束或取消即释放，等待写入不占用 GET 名额。 |
-| `timeout_count`、`skipped_count` | 本次运行按检查结束或跳过时刻累计。仅计检查超时和 `concurrency_limit` 跳过。目标忙优先，`target_busy`、未完成即取消的检查和跨过的节拍均不计入。 |
+| `in_flight`、`peak_in_flight`、`concurrency_limit` | 正在执行的 HTTP/HTTPS GET 数、本次运行峰值、并发上限（4）。检查结束或取消即释放，等待写入不占用 GET 名额。 |
+| `timeout_count`、`skipped_count` | 本次运行按检查结束或跳过时刻累计。HTTP/HTTPS 总时限超时和 `concurrency_limit` 跳过计入。目标忙优先，`target_busy`、未完成即取消的检查和跨过的节拍均不计入。 |
 | `database`、`retry_ms` | 已知 MySQL 状态 NOT_CHECKED、OK 或 DB_DEGRADED。本机取消等待时保留最近已知状态，观测与健康快照一致。实际连接或数据库操作失败仍报 DB_DEGRADED。读到对端关闭或写入失败后才收到停机信号，须保留该失败。本轮选定的退避毫秒数上限 16,000，下一轮开始或停机即归零。 |
 | `db_retry_count` | 进程启动时为 0。同一原件在本进程第一次写入（含重启后重提旧件）不加计，此后每次实际重提收到成功或失败结果均加 1。成功或换件保留累计值。只读核对、退避、空队、本机取消及本机 ACK 不增加计数。 |
 
@@ -584,11 +584,11 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 
 已提交而本机 ACK 失败时，对应的 `replay` 或新样本 `observation` 报 `committed=true`、`journal_acked=false`、`health.database=OK` 和 `delivery.ack_failed=true`。新样本直接首写的文本在对应观测行标明已提交和版本，紧接 ACK 未确认提示。统计同时失败时省略日志读数、积压未知。其余未交付样本各自报未确认。`recovery` 终报保留首错、JOURNAL_ERROR 和可能缺口，非零退出并按 §10.1 保全现场。
 
-#### 10.3 回环 HTTPS Provider 候选（P1-E）
+#### 10.3 回环 HTTPS Provider（P1-E）
 
-P1-E 在完整 A/B/C/D 基线上单独增加 HTTPS Provider。仅允许管理员明确授权的本机回环目标和 GET；候选配置不得指定或改变信任根、关闭证书验证、放宽到任意 URL、跟随跳转或降级为明文，且既有 HTTP 配置保持兼容。验证证书链与目标身份，连接、TLS 握手、请求、读取及正常关闭共用目标总时限；信任失败、身份不符、握手失败或超时记为 UNAVAILABLE，保留最近有效状态。可信端点的 HTTP 状态按目标期望判定。
+P1-E 在完整 A/B/C/D 基线上单独增加 HTTPS Provider。仅允许管理员明确授权的本机回环目标和固定 GET；候选配置不得指定或改变信任根、关闭证书验证、放宽到任意 URL、跟随跳转或降级为明文，且既有 HTTP 配置保持兼容。Probe 使用主机信任库验证证书链，并以 127.0.0.1 校验 IP 地址身份。连接、TLS 握手、请求、响应读取及正常 TLS close 共用目标总时限。主人已裁定选项 A，完整 HTTP 响应之后的正常 TLS close 仍受同一截止约束；若期限耗尽，本次结果为 UNAVAILABLE，保留最近有效目标状态。信任失败、身份不符、握手失败或任一阶段超时均按 UNAVAILABLE 处理。可信端点的 HTTP 状态按目标期望判定。
 
-P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_https.py`。接入 HTTPS 所需的能力声明、配置校验、调度、健康统计及相关测试可在已纳管的 Probe 文件中修改，沿用 §10.1 的目标授权与预算和 §10.2 的统计口径。实现 PR 按 §11.1–2 验真实回环 TLS、错误信任与身份、超时、响应限制、并发、MySQL 写入及 C 恢复。测试密钥只在临时目录生成并清理。
+P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_https.py`。接入 HTTPS 所需的能力声明、配置校验、调度、健康统计及相关测试可在已纳管的 Probe 文件中修改，沿用 §10.1 的目标授权与预算和 §10.2 的统计口径。归档验收覆盖可信 200/503、错误信任与 IP 身份、握手失败和超时、读取与关闭截止、取消、响应限制、并发及无敏感细节泄露；隔离 MySQL 验证样本落库、断库补交和核账，并复验原 HTTP 同版重启与同版异内容拒绝。测试证书与私钥只在临时目录生成并在用例结束时清理。
 
 ### Phase 2：与 Client 的客户网内协议
 
@@ -620,6 +620,8 @@ P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_h
 
 ### 11.1 功能与数据
 
+- [ ] P1-E 由真实归档入口执行固定回环 HTTPS。可信 200/503 分别按预期状态分类；信任链、IP SAN、握手、请求、读取及正常 TLS close 共同受目标总时限约束。完整响应后的 close 超时独立断言 UNAVAILABLE、最近有效状态保留和有界耗时，并保留 close 正常成功用例。验证既有 HTTP 同 revision/hash 重启仍能运行，同版改变 Provider/执行计划在任何 GET 前拒绝；可信 HTTPS 结果写入隔离 MySQL，断库时记入恢复日志，恢复后以双唯一键核对原记录、补交 ACK 和后续序号。
+
 - [ ] P1-D 在健康回环目标上对照断库、重启和恢复，按双键核对原 13 字段。文本与 JSON 逐件区分只读确认、积压首次写入、补交和未确认。多件等候输出或入队未返回时置停，逐件核对编号和首条收尾输出，覆盖已入队和已拒收后统计拒读。队首受保护后发 SIGTERM，对照本机取消、已降级、连接失败，以及读写已失败但尚未上报时置停，核对已知状态、未确认、重试、退避与重启核账。MySQL 确认后本机 ACK 失败仍报告原件、版本、动作、数据库事实、重试数及日志告警，核对停写、首错和唯一终报。
 
 - [ ] 目标仓库从空白初始化，不包含 Alert 复制过来的代码或 schema。
@@ -635,6 +637,8 @@ P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_h
 - [ ] F-10：两流程各测开/关 × 专项模型有/无，共 16 种组合。分别核对任务、网络调用和写入；互不代替。缺配置、关闭、无命中和模型异常有不同原因，主诊断、原始记录与通知不受影响。
 
 ### 11.2 安全与性能
+
+- [ ] P1-E 仅通过系统信任库校验由 127.0.0.1 连接的回环 HTTPS；候选输入不能提供信任根、跳过验证、任意 URL、redirect 或明文降级。失败结果不泄漏证书内容、密钥、请求头或原始异常；临时证书与私钥在受限本机夹具结束后清理。
 
 - [ ] P1-D 对照单位、周期、未知与实测零，按实际负载核查在途峰值、超时、满槽跳过、积压及容量拒收。A 退避期间入队的 B 在 A 核清或补交后只首写一次，沿用累计重试数。展示不额外触发业务查写、日志统计或过期清理。
 
@@ -681,7 +685,7 @@ P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_h
 | D-03 | 工程定标，不在现在反复问 | DB outage recovery journal | SQLite 只保存 Probe 本机有界、可重放的未提交 envelope/cursor；成功写回 MySQL 后清理，空间/TTL 超限明确暴露 gap。不要让 Client/其他主机直接访问 WAL 文件。容量测试后确定具体字节与 TTL。 |
 | D-04 | v1 默认已定 | Client→Probe 连接 | 首发默认 SSH `-L` 到 Probe loopback API，SSH 只开放受限转发；LAN/VPN TLS API 留作后续。更新通道的同一决定已写在更新方案第 13.1 节。工程需验证部署环境的路由、host-key pinning 与权限，不要再把“SSH 还是 LAN”当成未知产品问题。 |
 | D-05 | 已确认，不再询问 | 首发 OS、架构和安装方式 | Windows 11 x64 Client（MSIX/App Installer）；Ubuntu 24.04 LTS amd64 Probe（`.deb` + systemd），后续 Ubuntu LTS 经验证再加入。 |
-| D-06 | 已核实；建议首版范围 | Provider 与业务输入 | 主动探测默认限定 HTTP(S)、TCP、DNS；不含 ICMP（额外 Linux capability）、Docker socket 或 Kubernetes RBAC。应用主动推送的 AppEvent 是独立 Event Gateway，需自己的身份、事件 schema、幂等和速率/大小限制；无首发场景前不开放。Docker/Kubernetes 后续按最小权限和真实环境测试增加。 |
+| D-06 | 已核实；建议首版范围 | Provider 与业务输入 | 主动探测默认限定 HTTP(S)、TCP、DNS；P1-E 的 HTTPS 只固定连接已授权的 127.0.0.1，使用主机信任库验证证书链与 IP 身份，候选不改信任根。不含 ICMP（额外 Linux capability）、Docker socket 或 Kubernetes RBAC。应用主动推送的 AppEvent 是独立 Event Gateway，需自己的身份、事件 schema、幂等和速率/大小限制；无首发场景前不开放。Docker/Kubernetes 后续按最小权限和真实环境测试增加。 |
 | D-07 | 已核实；建议默认本地独立模型包 | RAG/模型部署 | Probe `.deb` 提供诊断/RAG runtime 与 adapter，不内置大型权重；模型以单独、签名、版本化 artifact 发布，客户可选在线下载或离线导入，默认不配置远程模型/Embedding endpoint。Embedding/模型更换需按 model ID、维度和索引版本重建/兼容检查。通过 Ubuntu 24.04 amd64 负载和中文资料召回 spike 定型号、RAM/磁盘下限和许可证；候选模型的许可证不能外推到其他模型。 |
 | D-08 | 方向清楚，配置细节后定 | SMTP 连接 | 邮件由 Probe 通过客户的 SMTP relay 出站发送，TLS 必需，凭据只留在 Probe 客户边界；具体 relay auth、发件域与 secret store 选择在 SMTP 配置实现前确定。 |
 | D-09 | 产品意图明确，默认可先实现 | 邮件内容与去重 | 目标是故障提醒运维、运维再用 Client 查看详情。建议默认通知 Episode open/recovered 和可行动的 Probe/DB/SMTP 健康事件，去重/抑制，邮件仅脱敏摘要；收件人由客户配置。更细的频率、维护窗口可后续调整。 |

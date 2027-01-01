@@ -6,6 +6,7 @@ from collections import deque
 from itertools import count
 
 import http_provider
+import https_provider
 from capabilities import MAX_TARGETS
 from health import Health
 
@@ -53,7 +54,8 @@ async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
         if skip_reason is None:
             health.started_check()
             try:
-                result = await http_provider.check(target)
+                provider = http_provider if target["provider"] == "http" else https_provider
+                result = await provider.check(target)
             finally:
                 checking.remove(index)
                 health.in_flight -= 1
