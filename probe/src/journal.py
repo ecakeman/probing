@@ -30,6 +30,10 @@ class JournalError(Exception):
         self.code = code
 
 
+class ExpiryError(JournalError):
+    """Failure in the writable part of a stats request."""
+
+
 @contextmanager
 def _errors():
     try:
@@ -476,9 +480,14 @@ class Journal:
             db.execute("""UPDATE delivery SET seq=NULL,id=NULL,body=NULL,attempt=NULL,
                           phase=NULL,reserve=? WHERE slot=1""", (" " * 2048,))
 
-    def stats(self, now_ms):
+    def stats(self, now_ms, *, expire=True):
+        if expire:
+            try:
+                with _errors():
+                    self._expire(now_ms)
+            except JournalError as error:
+                raise ExpiryError(error.code) from error
         with _errors():
-            self._expire(now_ms)
             pending, capacity, expired, reason = self._db.execute(
                 "SELECT pending, capacity, expired, last_gap FROM state").fetchone()
             oldest = self._db.execute("SELECT min(enqueued) FROM queue").fetchone()[0]

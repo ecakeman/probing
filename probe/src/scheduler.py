@@ -138,7 +138,9 @@ async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
             if not task.cancelled():
                 task.result()
 
-    # Only a clean stop reaches here. Give each completed result the same
+    # The sink defers read-only telemetry failures until this FIFO drains.
+    # A write failure propagates through task.result() or writer.result()
+    # and ends admission immediately. Give each completed result the same
     # cancellation contract as the active writer: start admission, then
     # cancel at the first suspension. The journal finishes its local work
     # in finally, while a stalled sink cannot hold shutdown indefinitely.

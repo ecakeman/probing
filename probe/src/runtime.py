@@ -128,7 +128,7 @@ def receipt_stats(journal, receipt):
     from journal import JournalError
 
     try:
-        return journal.stats(now_ms())
+        return journal.stats(now_ms(), expire=receipt["journal_acked"])
     except JournalError:
         if receipt["journal_acked"]:
             raise
@@ -242,10 +242,64 @@ def now_ms():
     return time.time_ns() // 1_000_000
 
 
+class _JournalWorker:
+    """Serialize the failure boundary with SQLite, including already queued calls."""
+
+    def __init__(self, pool, journal, stop):
+        self.pool = pool
+        self.journal = journal
+        self.loop = asyncio.get_running_loop()
+        self.stop = stop
+        self.first_error = None
+        self.write_failed = False
+        self.stats_failed = False
+
+    def submit(self, operation, *args):
+        return self.pool.submit(self._run, operation, *args)
+
+    def _fail(self, error):
+        if self.first_error is None:
+            self.first_error = error
+            self.loop.call_soon_threadsafe(self.stop.set)
+
+    def _run(self, operation, *args):
+        from journal import JournalError
+
+        # Permit release of the in-memory claim and mandatory conflict
+        # protection for an already attempted delivery, never a new put.
+        if self.write_failed and operation not in (self.journal.release, self.journal.block):
+            raise JournalError(self.first_error.code)
+        try:
+            return operation(*args)
+        except JournalError as error:
+            self.write_failed = True
+            self._fail(error)
+            raise
+
+    def _stats(self):
+        from journal import ExpiryError, JournalError
+
+        if self.stats_failed:
+            return None
+        try:
+            # After a failed write even a snapshot must skip TTL deletion.
+            if self.write_failed:
+                return self.journal.stats(now_ms(), expire=False)
+            return self.journal.stats(now_ms())
+        except JournalError as error:
+            self.stats_failed = True
+            if isinstance(error, ExpiryError):
+                self.write_failed = True
+            self._fail(error)
+            return None
+
+    async def stats(self):
+        return await self.loop.run_in_executor(self.pool, self._stats)
+
+
 async def watch(config, sequence, previous, store, output, journal, pool, health=None):
     import scheduler
     import storage
-    from journal import JournalError
 
     if health is None:
         health = Health(scheduler.CONCURRENCY)
@@ -253,6 +307,7 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
         health.phase = "RUNNING"
         health.revision = config["revision"]
     stop = asyncio.Event()
+    worker = _JournalWorker(pool, journal, stop)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
@@ -260,6 +315,7 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
     wake = asyncio.Event()
     wake.set()
     failures = 0
+    backoff = 0
     reported_gaps = 0
     display = asyncio.Lock()
     # Hold at most one schedule's worth of results for immediate confirmation. The
@@ -273,8 +329,18 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
             health.retry_ms = 0
         output(event)
 
+    def database_reply(status, sample, action):
+        nonlocal failures, backoff
+        health.database_reply(status, sample, action)
+        if status == "DB_DEGRADED":
+            # An admission may hold display when the reply arrives. Publish
+            # the selected delay with the failure, before the next snapshot.
+            failures = min(6, failures + 1)
+            backoff = random.uniform(0.125, 0.25) * 2 ** failures
+            health.retry_ms = round(backoff * 1000)
+
     def notify(status, sample, action):
-        loop.call_soon_threadsafe(health.database_reply, status, sample, action)
+        loop.call_soon_threadsafe(database_reply, status, sample, action)
 
     def observation(sample, stats, *, committed=False, queued=True, **details):
         summary = histories[sample["target_id"]].record(sample, now_ms())
@@ -290,15 +356,11 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
 
     async def admit(sample):
         async with display:
-            accepted = await loop.run_in_executor(pool, journal.put, sample, now_ms())
+            accepted = await asyncio.wrap_future(worker.submit(journal.put, sample, now_ms()))
             if failures or not accepted or len(waiting) >= len(histories):
-                stats = None
-                try:
-                    stats = await loop.run_in_executor(pool, journal.stats, now_ms())
-                finally:
-                    # A failed stats read cannot undo the known put result.
-                    flush_waiting(stats)
-                    observation(sample, stats, queued=accepted)
+                stats = await worker.stats()
+                flush_waiting(stats)
+                observation(sample, stats, queued=accepted)
             else:
                 waiting[sample["sequence"]] = sample
             wake.set()
@@ -328,7 +390,7 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
             failures = 0
             stats = None
             try:
-                stats = await loop.run_in_executor(pool, receipt_stats, journal, receipt)
+                stats = await worker.stats()
             finally:
                 # Even if reading the journal fails, report the database fact.
                 if waiting.pop(row["sequence"], None) is not None:
@@ -342,7 +404,7 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
                     publish(replay_event(receipt, stats))
 
     async def drain():
-        nonlocal failures, reported_gaps
+        nonlocal reported_gaps
         while not stop.is_set():
             await wake.wait()
             if stop.is_set():
@@ -351,13 +413,10 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
             health.retry_ms = 0
             receipt = {}
             try:
-                await asyncio.to_thread(replay_one, journal, store, now_ms(), pool, receipt=receipt, notify=notify)
+                await asyncio.to_thread(replay_one, journal, store, now_ms(), worker, receipt=receipt, notify=notify)
             except storage.Unavailable:
-                failures = min(6, failures + 1)
-                backoff = random.uniform(0.125, 0.25) * 2 ** failures
                 async with display:
-                    stats = await loop.run_in_executor(pool, journal.stats, now_ms())
-                    health.retry_ms = round(backoff * 1000)
+                    stats = await worker.stats()
                     flush_waiting(stats)
                     if stop.is_set():
                         return
@@ -376,7 +435,9 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
                 wake.set()
                 continue
             async with display:
-                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                stats = await worker.stats()
+                if stats is None:
+                    return
                 if not stats["pending"] and waiting:
                     flush_waiting(stats)  # Expired before delivery.
                 if stats["gap_count"] > reported_gaps:
@@ -398,21 +459,14 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
         # workers finish any SQLite transaction and surface its result.
         wake.set()
         await asyncio.gather(*tasks, return_exceptions=True)
-        stats_error = None
         if waiting:
             # Unsent rows are unconfirmed, not evidence of a database outage.
-            # Losing journal metrics must not hide the results or the first error.
-            try:
-                stats = await loop.run_in_executor(pool, journal.stats, now_ms())
-            except JournalError as exc:
-                stats_error = exc
-                stats = None
-            flush_waiting(stats)
+            flush_waiting(await worker.stats())
+        if worker.first_error is not None:
+            raise worker.first_error
         for task in tasks:
             if not task.cancelled():
                 task.result()
-        if stats_error is not None:
-            raise stats_error
 
 
 def serve(args):
