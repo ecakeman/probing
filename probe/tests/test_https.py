@@ -208,25 +208,30 @@ class HttpsTests(unittest.IsolatedAsyncioTestCase):
         await self.verify(port, "HEALTHY", "http_ok", 200)
 
         response_complete = asyncio.Event()
+        close_waiting = asyncio.Event()
         release_close = asyncio.Event()
         self.releases.append(release_close)
         original_response = http_provider._response
         original_wait_closed = asyncio.StreamWriter.wait_closed
+        first_client_close = True
         async def response_complete_after_read(reader):
             code = await original_response(reader)
             response_complete.set()
             return code
         async def hold_client_close(writer):
-            is_server = writer.get_extra_info("sockname")[1] == port
-            await original_wait_closed(writer)
-            if not is_server:
-                await response_complete.wait()
+            nonlocal first_client_close
+            is_server = writer in self.writers
+            if not is_server and first_client_close:
+                first_client_close = False
+                close_waiting.set()
                 await release_close.wait()
+            await original_wait_closed(writer)
         started = time.monotonic()
         with (self.trust(), patch.object(http_provider, "_response", response_complete_after_read),
               patch.object(asyncio.StreamWriter, "wait_closed", hold_client_close)):
             task = asyncio.create_task(https_provider.check(self.target(port, timeout=180)))
             await asyncio.wait_for(response_complete.wait(), 1)
+            await asyncio.wait_for(close_waiting.wait(), 1)
             result = await task
         elapsed = time.monotonic() - started
         release_close.set()

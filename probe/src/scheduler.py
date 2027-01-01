@@ -54,7 +54,7 @@ async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
         if skip_reason is None:
             health.started_check()
             try:
-                provider = http_provider if target["provider"] == "http" else https_provider
+                provider = http_provider if target.get("provider", "http") == "http" else https_provider
                 result = await provider.check(target)
             finally:
                 checking.remove(index)

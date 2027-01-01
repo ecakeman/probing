@@ -18,6 +18,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from uuid import uuid4
+from unittest.mock import patch
 
 import capabilities
 

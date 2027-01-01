@@ -173,7 +173,8 @@ async def _check(target, provider, tls_context=None):
                         await writer.wait_closed()
                 else:
                     try:
-                        await reader.read()
+                        if await reader.read(1):
+                            raise ValueError
                         await writer.wait_closed()
                     except BaseException:
                         writer.transport.abort()
