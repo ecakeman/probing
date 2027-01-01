@@ -412,8 +412,24 @@ class StorageTest(unittest.TestCase):
                 stream, _ = idle.accept()
                 with stream:
                     store.close()
-                    with self.assertRaises(storage.Unavailable):
+                    with self.assertRaises(storage.Cancelled):
                         pending.result(timeout=1)
+
+    def test_local_shutdown_interrupts_writes_but_does_not_mask_a_server_error(self):
+        with self.store._connected() as stream:
+            self.store.close()
+            with self.assertRaises(storage.Cancelled):
+                stream.sendall(b"x")
+
+        store = storage.Store(**self.options)
+        self.addCleanup(store.close)
+        with self.assertRaises(storage.Unavailable) as failure:
+            with store._transaction() as cursor:
+                try:
+                    cursor.execute("SIGNAL SQLSTATE '45000'")
+                finally:
+                    store.close()
+        self.assertNotIsInstance(failure.exception, storage.Cancelled)
 
     def test_real_socket_failure_does_not_report_success_or_expose_credentials(self):
         missing = self.options["unix_socket"] + ".missing"

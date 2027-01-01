@@ -514,6 +514,68 @@ class MySQLAcceptanceTest(unittest.TestCase):
                 self.assertFalse(proc.events, "Startup outage emitted extra events")
                 self.assertEqual(self.server.requests, [], "Probe sampled before activation")
 
+    def test_sigterm_after_claim_preserves_known_database_unless_connect_fails(self):
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import journal
+        import runtime
+        import storage
+
+        claim, close = journal.Journal.claim, storage.Store.close
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        args = SimpleNamespace(config=self.config, policy=[self.policy], local=[self.local],
+                               init_db=True, json=True)
+        for offline, expected in ((False, "OK"), (True, "DB_DEGRADED")):
+            with self.subTest(offline=offline):
+                local = json.loads(self.local.read_text())
+                local["probe_id"] = "stop-" + uuid4().hex
+                local["journal"]["path"] = str(self.root / (expected + ".db"))
+                self.local.write_text(json.dumps(local))
+                self.write_config(7)
+                closed = threading.Event()
+
+                def interrupt(queue, now):
+                    sample = claim(queue, now)
+                    if sample:
+                        if offline:
+                            self.link.unlink()
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        self.assertTrue(closed.wait(2))
+                    return sample
+
+                def shutdown(store):
+                    close(store)
+                    closed.set()
+
+                with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD=PASSWORD),
+                      patch.object(journal.Journal, "claim", interrupt),
+                      patch.object(storage.Store, "close", shutdown),
+                      patch("sys.stdout", new_callable=io.StringIO) as out):
+                    self.assertEqual(runtime.serve(args), 0)
+                active, row = map(json.loads, out.getvalue().splitlines())
+                self.assertEqual(active["health"]["database"], "OK")
+                self.assertEqual((row["database"], row["health"]["database"]), (expected, expected))
+                self.assertEqual(row["health"]["phase"], "STOPPING")
+                self.assertEqual((row["health"]["retry_ms"], row["health"]["db_retry_count"]), (0, 0))
+                self.assertEqual((row["status"], row["committed"], row["unconfirmed"]), ("HEALTHY", False, 1))
+                self.check_durable(row, count=0)
+                if offline:
+                    self.link.symlink_to(self.socket)
+                # A stale revision prevents new sampling after cold reconciliation.
+                self.write_config(6)
+                restarted = self.start()
+                restarted.finish(2)
+                replay, rejection = restarted.history
+                self.assertEqual(rejection["code"], "stale_revision")
+                self.assertEqual(replay["observation_id"], row["observation_id"])
+                self.assertEqual(replay["action"], "resubmitted")
+                self.assertTrue(replay["journal_acked"])
+                self.assertEqual(replay["journal"]["pending"], 0)
+                self.check_durable(row, count=1)
+
     def test_real_http_mysql_restart_rejection_and_outage(self):
         proc = self.start(initialize=True)
         digest = self.activate(proc)

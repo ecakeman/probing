@@ -103,8 +103,9 @@ def replay_one(journal, store, now_ms, pool=None, *, receipt=None, notify=None):
                 error = storage.Conflict("observation_conflict")
                 error.replay_blocked = True
                 raise error from None
-            except storage.Unavailable:
-                if notify:
+            except storage.Unavailable as error:
+                # Local cancellation leaves the head protected without a database reply.
+                if notify and not isinstance(error, storage.Cancelled):
                     notify("DB_DEGRADED", sample, action)
                 raise
             # Count a completed attempt before a local ACK can fail.
@@ -332,7 +333,7 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
     def database_reply(status, sample, action):
         nonlocal failures, backoff
         health.database_reply(status, sample, action)
-        if status == "DB_DEGRADED":
+        if status == "DB_DEGRADED" and not stop.is_set():
             # An admission may hold display when the reply arrives. Publish
             # the selected delay with the failure, before the next snapshot.
             failures = min(6, failures + 1)
@@ -414,6 +415,8 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
             receipt = {}
             try:
                 await asyncio.to_thread(replay_one, journal, store, now_ms(), worker, receipt=receipt, notify=notify)
+            except storage.Cancelled:
+                return  # Shutdown flushes unconfirmed samples with the last known state.
             except storage.Unavailable:
                 async with display:
                     stats = await worker.stats()

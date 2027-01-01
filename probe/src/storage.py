@@ -113,16 +113,16 @@ class Store:
             self._closed = True
             for stream in self._streams:
                 with contextlib.suppress(OSError):
-                    stream.shutdown(socket.SHUT_RDWR)
+                    stream.interrupt()
 
     @contextlib.contextmanager
     def _connected(self):
-        with socket.socket(socket.AF_UNIX) as stream:
+        with _Stream(self._guard) as stream:
             stream.settimeout(1)
             stream.connect(self._socket)
             with self._guard:
                 if self._closed:
-                    raise Unavailable(Unavailable.code)
+                    raise Cancelled(Cancelled.code)
                 self._streams.add(stream)
             try:
                 yield stream
@@ -263,3 +263,39 @@ class Store:
                 cursor.execute("""UPDATE probe_status SET target_status = %s, last_success_ms = %s
                                   WHERE probe_id = %s""",
                                (json.dumps(targets), latest.get("last_success_ms"), probe_id))
+
+
+class Cancelled(Unavailable):
+    """Store.close interrupted delivery locally. No new database verdict."""
+
+
+class _Stream(socket.socket):
+    """Identify local shutdown at the socket, before the driver translates EOF/EPIPE."""
+
+    def __init__(self, guard):
+        super().__init__(socket.AF_UNIX)
+        self._guard = guard
+        self._interrupted = False
+
+    def interrupt(self):
+        # Store.close holds the guard until shutdown has succeeded or failed.
+        self.shutdown(socket.SHUT_RDWR)
+        self._interrupted = True
+
+    def _check_interrupted(self):
+        with self._guard:
+            if self._interrupted:
+                raise Cancelled(Cancelled.code) from None
+
+    def recv_into(self, *args):
+        count = super().recv_into(*args)
+        if not count:
+            self._check_interrupted()
+        return count
+
+    def sendall(self, *args):
+        try:
+            super().sendall(*args)
+        except BrokenPipeError:
+            self._check_interrupted()
+            raise
