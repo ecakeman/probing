@@ -4,6 +4,8 @@ import asyncio
 import io
 import json
 import os
+import socket
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -137,12 +139,10 @@ class StorageTest(unittest.TestCase):
             attempt = self.sample(index, status=status, reason=reason, http_status=None,
                                   duration_ms=0 if status == "SKIPPED" else 10)
             self.store.append(attempt)
-            self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations"
-                               " WHERE observation_id = %s", (attempt["observation_id"],))
-            self.assertEqual(self.cursor.fetchone(), {
-                "status": status, "reason": reason, "http_status": None,
-                "duration_ms": attempt["duration_ms"],
-            })
+            self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations WHERE observation_id = %s",
+                               (attempt["observation_id"],))
+            self.assertEqual(self.cursor.fetchone(), {"status": status, "reason": reason,
+                             "http_status": None, "duration_ms": attempt["duration_ms"]})
             state = self.state()
             target = state["target_status"]["Api"]
             self.assertEqual(target["last_attempt_ms"], attempt["observed_ms"])
@@ -163,30 +163,66 @@ class StorageTest(unittest.TestCase):
         previous = self.store.history(self.probe, 1)
         output = []
         reasons = ("target_busy", "concurrency_limit")
+        queue_holder = [None]
+        pool_holder = [None]
 
         async def replay_scheduler(targets, emit, stop):
-            for reason in reasons:
+            for index, reason in enumerate(reasons):
                 observed = time.time_ns() // 1_000_000
                 await emit(targets[0], observed - 10, {
                     "status": "SKIPPED", "reason": reason, "http_status": None,
                     "duration_ms": 0, "observed_ms": observed,
                 })
+                deadline = time.monotonic() + 2
+                delivered = None
+                while time.monotonic() < deadline:
+                    delivered = next((event for event in output
+                                      if event.get("event") == "observation"
+                                      and event.get("sequence") == 2 + index), None)
+                    pending = await asyncio.wrap_future(pool_holder[0].submit(queue_holder[0].stats, observed))
+                    if delivered is not None and pending["pending"] == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("SKIPPED sample was not independently committed and ACKed before scheduler return")
+                self.assertIs(delivered["committed"], True)
+                fields = ("observation_id", "probe_id", "sequence", "target_id", "service_id",
+                          "revision", "planned_ms", "observed_ms", "status", "reason",
+                          "http_status", "duration_ms", "stale_ms")
+                columns = ", ".join(f"`{field}`" for field in fields)
+                expected = tuple(delivered[field] for field in fields)
+                for clause, params in (("observation_id=%s", (delivered["observation_id"],)),
+                                       ("probe_id=%s AND `sequence`=%s",
+                                        (self.probe, delivered["sequence"]))):
+                    self.cursor.execute(f"SELECT {columns} FROM observations WHERE {clause}", params)
+                    self.assertEqual(self.cursor.fetchall(), [dict(zip(fields, expected))])
 
-        with patch("scheduler.run", replay_scheduler):
-            asyncio.run(runtime.watch(config, 1, previous, self.store, output.append))
-
-        self.assertEqual([event["reason"] for event in output], list(reasons))
-        self.assertEqual([event["last_valid_status"] for event in output], ["HEALTHY"] * 2)
-        self.assertEqual([event["last_success_ms"] for event in output],
+        from journal import Journal
+        with tempfile.TemporaryDirectory() as root:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool_holder[0] = pool
+                queue = pool.submit(Journal, path=root + "/journal.db", max_bytes=65536,
+                                    ttl_ms=60000, probe_id=self.probe).result()
+                queue_holder[0] = queue
+                with patch("scheduler.run", replay_scheduler):
+                    asyncio.run(runtime.watch(config, 1, previous, self.store, output.append, queue, pool))
+                pool.submit(queue.close).result()
+        self.assertEqual([event["reason"] for event in output if event["event"] == "observation"], list(reasons))
+        self.assertEqual([event["last_valid_status"] for event in output if event["event"] == "observation"], ["HEALTHY"] * 2)
+        self.assertEqual([event["last_success_ms"] for event in output if event["event"] == "observation"],
                          [healthy["observed_ms"]] * 2)
-        self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations"
-                           " WHERE probe_id = %s ORDER BY `sequence`", (self.probe,))
-        self.assertEqual(self.cursor.fetchall(), [
+        deadline = time.monotonic() + 2
+        rows = []
+        while time.monotonic() < deadline:
+            self.cursor.execute("SELECT status, reason, http_status, duration_ms FROM observations WHERE probe_id = %s ORDER BY `sequence`", (self.probe,))
+            rows = self.cursor.fetchall()
+            if len(rows) == 3:
+                break
+            time.sleep(0.02)
+        self.assertEqual(rows, [
             {"status": "HEALTHY", "reason": "ok", "http_status": 200, "duration_ms": 10},
-            {"status": "SKIPPED", "reason": "target_busy",
-             "http_status": None, "duration_ms": 0},
-            {"status": "SKIPPED", "reason": "concurrency_limit",
-             "http_status": None, "duration_ms": 0},
+            {"status": "SKIPPED", "reason": "target_busy", "http_status": None, "duration_ms": 0},
+            {"status": "SKIPPED", "reason": "concurrency_limit", "http_status": None, "duration_ms": 0},
         ])
         state = self.state()
         target = state["target_status"]["Api"]
@@ -195,6 +231,81 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(target["last_valid_ms"], healthy["observed_ms"])
         self.assertEqual(target["last_success_ms"], healthy["observed_ms"])
         self.assertEqual(state["last_success_ms"], healthy["observed_ms"])
+
+    def test_runtime_ack_failure_leaves_original_skip_for_restart_idempotency(self):
+        from journal import Journal, JournalError
+
+        config = {"probe_id": self.probe, "revision": 1, "targets": [{
+            "target_id": "Api", "service_id": "Site", "stale_ms": 10_000,
+            "budget": {"interval_ms": 1000},
+        }]}
+        self.store.activate(self.probe, 1, "one", config)
+        healthy = self.sample(1)
+        self.store.append(healthy)
+        output = []
+        now = time.time_ns() // 1_000_000
+        queued = {"status": "SKIPPED", "reason": "target_busy", "http_status": None,
+                  "duration_ms": 0, "observed_ms": now}
+        with tempfile.TemporaryDirectory() as root:
+            options = dict(path=root + "/journal.db", max_bytes=65536, ttl_ms=60000, probe_id=self.probe)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                queue = pool.submit(Journal, **options).result()
+                original_ack = queue.ack
+                failed = [False]
+                def fail_first_ack(sample):
+                    if not failed[0]:
+                        failed[0] = True
+                        raise JournalError("journal_io")
+                    return original_ack(sample)
+                queue.ack = fail_first_ack
+
+                async def one_tick(targets, emit, stop):
+                    await emit(targets[0], now - 10, queued)
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and not failed[0]:
+                        await asyncio.sleep(0.005)
+                    stop.set()
+
+                with patch("scheduler.run", one_tick):
+                    with self.assertRaises(JournalError):
+                        asyncio.run(runtime.watch(config, 1, self.store.history(self.probe, 1),
+                                                  self.store, output.append, queue, pool))
+                stats = pool.submit(queue.stats, now).result()
+                self.assertEqual(stats["pending"], 1)
+                event = next(item for item in output if item.get("event") == "observation")
+                self.assertIs(event["committed"], True)
+                self.assertEqual(event["database"], "OK")
+                self.assertIs(event["journal_acked"], False)
+                self.assertEqual(event["unconfirmed"], 1)
+                exact = {key: event[key] for key in ("observation_id", "probe_id", "sequence",
+                        "target_id", "service_id", "revision", "planned_ms", "observed_ms",
+                        "status", "reason", "http_status", "duration_ms", "stale_ms")}
+                self.assertEqual(pool.submit(queue.peek, now).result(), exact)
+                pool.submit(queue.close).result()
+
+            restarted = Journal(**options)
+            resumed_store = storage.Store(**self.options)
+            try:
+                with patch.object(resumed_store, "append") as append:
+                    self.assertEqual(runtime.replay_one(restarted, resumed_store, now), exact)
+                    append.assert_not_called()
+                self.assertIsNone(runtime.replay_one(restarted, resumed_store, now))
+                self.assertEqual(restarted.stats(now)["pending"], 0)
+                for clause, params in (("observation_id=%s", (exact["observation_id"],)),
+                                       ("probe_id=%s AND `sequence`=%s",
+                                        (self.probe, exact["sequence"]))):
+                    fields = ", ".join(f"`{name}`" for name in exact)
+                    self.cursor.execute(f"SELECT {fields} FROM observations WHERE {clause}", params)
+                    self.assertEqual(self.cursor.fetchall(), [exact])
+                self.assertEqual(resumed_store.activate(self.probe, 1, "one", config), exact["sequence"])
+                self.assertEqual(exact["sequence"] + 1, restarted.cursor + 1)
+                state = self.state()["target_status"]["Api"]
+                self.assertEqual(state["last_reason"], "target_busy")
+                self.assertEqual(state["last_valid_status"], "HEALTHY")
+                self.assertEqual(state["last_success_ms"], healthy["observed_ms"])
+            finally:
+                restarted.close()
+                resumed_store.close()
 
     def test_foreground_service_audits_id_and_sequence_on_collision(self):
         # Real MySQL conflict, captured at the CLI stream without installing a test logger.
@@ -206,10 +317,13 @@ class StorageTest(unittest.TestCase):
         args = SimpleNamespace(config="candidate", policy=["policy"], local=["local"],
                                json=True, init_db=False)
 
-        async def collide(config, sequence, previous, store, output):
+        async def collide(config, sequence, previous, store, output, journal, pool):
             store.append(first | mutation)
 
-        with (patch.object(runtime, "bindings", return_value=(plan, "config", db)),
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        journal = dict(path=root.name + "/journal.db", max_bytes=65536, ttl_ms=60000)
+        with (patch.object(runtime, "bindings", return_value=(plan, "config", db, journal)),
               patch.dict(os.environ, PROBING_MYSQL_PASSWORD=self.options["password"]),
               patch.object(runtime, "watch", collide), patch("sys.stdout", new_callable=io.StringIO),
               patch("sys.stderr", new_callable=io.StringIO) as stream):
@@ -285,6 +399,21 @@ class StorageTest(unittest.TestCase):
         self.store.append(sample)
         self.assertEqual(self.state()["observation_count"], 1)
         self.assertEqual(self.store.activate(self.probe, 1, "one", {}), 1)
+
+    def test_shutdown_interrupts_an_unresponsive_database(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as idle:
+            path = tmp + "/idle.sock"
+            idle.bind(path)
+            idle.listen(1)
+            idle.settimeout(3)
+            store = storage.Store(**(self.options | {"unix_socket": path}))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(store.append, self.sample(1))
+                stream, _ = idle.accept()
+                with stream:
+                    store.close()
+                    with self.assertRaises(storage.Unavailable):
+                        pending.result(timeout=1)
 
     def test_real_socket_failure_does_not_report_success_or_expose_credentials(self):
         missing = self.options["unix_socket"] + ".missing"

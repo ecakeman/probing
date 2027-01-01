@@ -114,3 +114,8 @@ async def run(targets, emit, stop, *, concurrency=4):
         for task in remaining:
             task.cancel()
         await asyncio.gather(*remaining, return_exceptions=True)
+        # Cancellation may race an emit task finishing its local journal write.
+        # Do not turn a late write failure into a clean scheduler shutdown.
+        for task in remaining:
+            if not task.cancelled():
+                task.result()

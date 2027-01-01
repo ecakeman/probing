@@ -4,6 +4,8 @@ import contextlib
 import json
 import logging
 import socket
+import sys
+import threading
 
 import pymysql
 from pymysql.constants import ER
@@ -101,31 +103,77 @@ class Store:
     def __init__(self, *, unix_socket, user, password, database):
         self._socket = unix_socket
         self._options = dict(user=user, password=password, database=database)
+        self._closed = False
+        self._streams = set()
+        self._guard = threading.Lock()
 
     def close(self):
-        """Each operation already closes its own connection."""
+        """Interrupt blocked I/O. An interrupted transaction is never an acknowledgement."""
+        with self._guard:
+            self._closed = True
+            for stream in self._streams:
+                with contextlib.suppress(OSError):
+                    stream.shutdown(socket.SHUT_RDWR)
+
+    @contextlib.contextmanager
+    def _connected(self):
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(1)
+            stream.connect(self._socket)
+            with self._guard:
+                if self._closed:
+                    raise Unavailable(Unavailable.code)
+                self._streams.add(stream)
+            try:
+                yield stream
+            finally:
+                with self._guard:
+                    self._streams.discard(stream)
 
     @contextlib.contextmanager
     def _transaction(self):
         # Own the socket before connect: a failed connect must also close its descriptor.
+        recognized = None
         try:
-            with socket.socket(socket.AF_UNIX) as stream:
-                stream.settimeout(3)
-                stream.connect(self._socket)
-                with pymysql.connect(**self._options, defer_connect=True, autocommit=False,
+            with self._connected() as stream:
+                db = pymysql.connect(**self._options, defer_connect=True, autocommit=False,
                                      read_timeout=3, write_timeout=3,
-                                     cursorclass=pymysql.cursors.DictCursor) as db:
+                                     cursorclass=pymysql.cursors.DictCursor)
+                failure = None
+                try:
                     db.connect(sock=stream)
                     try:
                         with db.cursor() as cursor:
-                            yield cursor
+                            try:
+                                yield cursor
+                            except Conflict as error:
+                                recognized = error
+                                raise
                         db.commit()
-                    except BaseException:
-                        db.rollback()
+                    except BaseException as error:
+                        failure = error
+                        # Preserve the domain exception (especially Conflict)
+                        # even if rollback loses the socket concurrently.
+                        try:
+                            db.rollback()
+                        except BaseException:
+                            _audit.warning("mysql_rollback_failed while preserving transaction error")
                         raise
+                finally:
+                    pending_exception = sys.exc_info()[0] is not None
+                    try:
+                        db.close()
+                    except BaseException:
+                        if failure is None and not pending_exception:
+                            raise
+                        _audit.warning("mysql_close_failed while preserving transaction error")
         # PyMySQL can also raise RuntimeError for a missing authentication dependency.
-        except (pymysql.MySQLError, OSError, UnicodeError, RuntimeError):
-            raise Unavailable(Unavailable.code) from None
+        except BaseException as error:
+            if recognized is not None:
+                raise recognized from None
+            if isinstance(error, (pymysql.MySQLError, OSError, UnicodeError, RuntimeError)):
+                raise Unavailable(Unavailable.code) from None
+            raise
 
     def initialize(self):
         """Explicit setup only. MySQL commits DDL separately, so every step is repeatable."""
@@ -167,6 +215,21 @@ class Store:
             if not row:
                 raise Conflict("stale_revision")
             return json.loads(row["target_status"])
+
+    def verify(self, sample):
+        """Read both identities after indeterminate delivery, without inserting."""
+        with self._transaction() as cursor:
+            cursor.execute(f"SELECT {_COLUMNS} FROM observations WHERE observation_id=%s",
+                           (sample["observation_id"],))
+            by_id = cursor.fetchone()
+            cursor.execute(f"SELECT {_COLUMNS} FROM observations WHERE probe_id=%s AND `sequence`=%s",
+                           (sample["probe_id"], sample["sequence"]))
+            by_sequence = cursor.fetchone()
+            if by_id is None and by_sequence is None:
+                return False
+            if by_id == sample and by_sequence == sample:
+                return True
+            raise _observation_conflict(sample)
 
     def append(self, sample):
         probe_id = sample["probe_id"]

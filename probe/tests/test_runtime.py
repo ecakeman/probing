@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from config import Rejected
+import journal
 from runtime import History, bindings, report, serve
 import storage
 
@@ -31,6 +32,7 @@ class RuntimeTest(unittest.TestCase):
         self.endpoint = dict(target_id="api", service_id="billing", port=8000, path="/ready",
                              healthy_code=200, stale_ms=2000)
         self.local = {"schema_version": 1, "probe_id": "runtime-test", "targets": [self.endpoint],
+                      "journal": dict(path=str(root / "recovery.db"), max_bytes=65536, ttl_ms=60000),
                       "mysql": dict(unix_socket=str(root / "db.sock"), user="local", database="test")}
 
     def save(self):
@@ -40,7 +42,7 @@ class RuntimeTest(unittest.TestCase):
         return self.args.policy[0], self.args.config, self.args.local[0]
 
     def test_hash_covers_approved_execution_plan_not_credentials(self):
-        first, digest, _ = bindings(*self.save())
+        first, digest, _, _ = bindings(*self.save())
         self.assertNotIn("mysql", first)
         self.local["mysql"]["user"] = "other"
         self.assertEqual(bindings(*self.save())[1], digest)
@@ -93,10 +95,8 @@ class RuntimeTest(unittest.TestCase):
                     failure = store.initialize if initialize else store.activate
                     failure.side_effect = storage.Unavailable()
                     self.assertEqual(serve(self.args), 1)
-
-                self.assertEqual(json.loads(output.getvalue()), {
-                    "event": "startup", "status": "DB_DEGRADED", "activated": None,
-                })
+                self.assertEqual(json.loads(output.getvalue()),
+                                 {"event": "startup", "status": "DB_DEGRADED", "activated": None})
                 if initialize:
                     store.initialize.assert_called_once_with()
                     store.activate.assert_not_called()
@@ -107,13 +107,49 @@ class RuntimeTest(unittest.TestCase):
                 watch.assert_not_called()
         self.args.init_db = True
 
+    def test_startup_blocked_conflict_stops_before_activation_or_http(self):
+        from journal import JournalError
+
+        self.save()
+        with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
+              patch("journal.Journal") as journal_class, patch("storage.Store") as store_class,
+              patch("runtime.watch") as watch, patch("sys.stdout", new_callable=io.StringIO) as output):
+            journal_class.return_value.blocked_info.return_value = {"sequence": 4,
+                                                                       "observation_id": "blocked-id",
+                                                                       "reason": "observation_conflict"}
+            self.assertEqual(serve(self.args), 1)
+        event = json.loads(output.getvalue())
+        self.assertEqual((event["status"], event["reason"], event["possible_gap"]),
+                         ("FAILED", "blocked_observation_conflict", False))
+        store_class.return_value.initialize.assert_not_called()
+        store_class.return_value.activate.assert_not_called()
+        watch.assert_not_called()
+
+    def test_replay_cannot_overwrite_a_newer_health_result(self):
+        history = History({"last_valid_sequence": 8, "last_valid_status": "UNHEALTHY",
+                           "last_valid_ms": 800, "last_success_sequence": 5, "last_success_ms": 500})
+        for sequence in (7, 1):
+            info = history.record(dict(sequence=sequence, status="HEALTHY", observed_ms=sequence * 100,
+                                       stale_ms=1000), 900)
+            self.assertEqual(info["last_valid_status"], "UNHEALTHY")
+            self.assertEqual(info["last_success_ms"], 700)
+
+    def test_recovery_settings_fail_before_activation(self):
+        settings = self.local["journal"]
+        for change in ({"path": "relative.db"}, {"max_bytes": 65535}, {"ttl_ms": 0},
+                       {"ttl_ms": True}, {"max_bytes": 2**31}, {"other": 1}):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                self.local["journal"] = settings | change
+                bindings(*self.save())
+
     def test_delayed_health_and_last_valid_failure_in_default_output(self):
         history = History({})
-        late = history.record(dict(observed_ms=100, status="HEALTHY", stale_ms=500), 2100)
+        late = history.record(dict(sequence=1, observed_ms=100, status="HEALTHY", stale_ms=500), 2100)
         self.assertEqual((late["last_success_ms"], late["freshness"]), (100, "STALE"))
-        history.record(dict(observed_ms=2200, status="UNHEALTHY", stale_ms=500), 2200)
-        sample = dict(observed_ms=2300, status="UNAVAILABLE", stale_ms=500)
-        event = dict(event="observation", target_id="api", observation_id="test", sequence=3,
+        history.record(dict(sequence=2, observed_ms=2200, status="UNHEALTHY", stale_ms=500), 2200)
+        sample = dict(sequence=3, observed_ms=2300, status="UNAVAILABLE", stale_ms=500)
+        event = dict(event="observation", target_id="api", observation_id="test", committed=True,
+                     accepted_by_journal=True,
                      reason="timeout", database="OK", unconfirmed=0, **sample, **history.record(sample, 2300))
         with patch("sys.stdout", new_callable=io.StringIO) as output:
             report(event, False)
@@ -123,14 +159,15 @@ class RuntimeTest(unittest.TestCase):
 
     def test_skipped_reason_is_preserved_in_text_and_json_output(self):
         history = History({})
-        previous = history.record(dict(observed_ms=1000, status="HEALTHY", stale_ms=10_000), 1000)
+        previous = history.record(dict(sequence=1, observed_ms=1000, status="HEALTHY", stale_ms=10_000), 1000)
         for sequence, reason in enumerate(("target_busy", "concurrency_limit"), 2):
             sample = dict(event="observation", target_id="api", observation_id=f"skip-{sequence}",
                           sequence=sequence, status="SKIPPED", reason=reason, http_status=None,
                           duration_ms=0, observed_ms=2000 + sequence, stale_ms=10_000)
             state = history.record(sample, sample["observed_ms"])
             self.assertEqual(state, previous | {"freshness": "FRESH"})
-            event = sample | state | {"database": "OK", "unconfirmed": 0}
+            event = sample | state | {"database": "OK", "unconfirmed": 0,
+                                     "committed": True, "accepted_by_journal": True}
             with patch("sys.stdout", new_callable=io.StringIO) as output:
                 report(event, False)
             self.assertIn(f"SKIPPED ({reason})", output.getvalue())
@@ -152,7 +189,664 @@ class RuntimeTest(unittest.TestCase):
                                               (15, "SKIPPED", "target_busy", "STALE"),
                                               (16, "SKIPPED", "concurrency_limit", "STALE"),
                                               (0, "UNAVAILABLE", "timeout", "STALE")):
-            state = history.record(dict(observed_ms=now, status=status, reason=reason, stale_ms=10), now)
+            state = history.record(dict(sequence=now + 1, observed_ms=now, status=status, reason=reason, stale_ms=10), now)
             self.assertEqual(state["last_success_ms"], 1)
             self.assertEqual(state["freshness"], expected)
         self.assertEqual(state["last_valid_status"], "UNHEALTHY")
+
+    def test_stalled_mysql_cannot_block_local_admission(self):
+        import asyncio
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from journal import Journal
+        import runtime
+        import storage
+
+        blocked, release = threading.Event(), threading.Event()
+
+        class BlockedStore:
+            def append(self, sample):
+                blocked.set()
+                release.wait(4)
+                raise storage.Unavailable()
+
+            def close(self):
+                release.set()
+
+        async def schedule(targets, emit, stop):
+            result = dict(status="HEALTHY", reason="http_ok", http_status=200, duration_ms=0,
+                          observed_ms=runtime.now_ms())
+            try:
+                await asyncio.wait_for(emit(targets[0], runtime.now_ms(), result), 1)
+                self.assertTrue(await asyncio.to_thread(blocked.wait, 1))
+                await asyncio.wait_for(emit(targets[0], runtime.now_ms(), result), 1)
+            finally:
+                stop.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch("scheduler.run", schedule):
+            journal = pool.submit(Journal, probe_id="runtime-test", **self.local["journal"]).result()
+            try:
+                config = dict(targets=[self.endpoint], probe_id="runtime-test", revision=4)
+                events = []
+                asyncio.run(runtime.watch(config, 0, {}, BlockedStore(), events.append, journal, pool))
+                self.assertEqual(pool.submit(journal.stats, runtime.now_ms()).result()["pending"], 2)
+                self.assertFalse(any(event.get("committed") for event in events))
+            finally:
+                pool.submit(journal.close).result()
+
+    def test_journal_failure_stops_service_and_reports_possible_gap(self):
+        from journal import JournalError
+
+        self.save()
+        for as_json in (True, False):
+            self.args.json = as_json
+            with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="not-in-report"),
+                  patch("journal.Journal", side_effect=JournalError("capacity_too_small")),
+                  patch("storage.Store") as store, patch("sys.stdout", new_callable=io.StringIO) as out):
+                self.assertEqual(serve(self.args), 1)
+                store.return_value.activate.assert_not_called()
+                self.assertNotIn("not-in-report", out.getvalue())
+                if as_json:
+                    event = json.loads(out.getvalue())
+                    self.assertEqual(event["status"], "JOURNAL_ERROR")
+                    self.assertIs(event["possible_gap"], True)
+                else:
+                    self.assertIn("可能有数据缺口", out.getvalue())
+
+    def run_service(self, schedule, append, *, identity=None, ttl_ms=60_000, verify=None):
+        self.local["journal"]["ttl_ms"] = ttl_ms
+        self.save()
+        with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="not-in-audit"),
+              patch("storage.Store") as store, patch("scheduler.run", schedule),
+              patch("sys.stdout", new_callable=io.StringIO) as out,
+              patch("sys.stderr", new_callable=io.StringIO) as audit):
+            store.return_value.activate.return_value = 0
+            store.return_value.history.return_value = {}
+            store.return_value.append.side_effect = append
+            store.return_value.verify.side_effect = verify or storage.Unavailable()
+            if identity:
+                with patch("runtime.uuid.uuid4", return_value=identity):
+                    result = serve(self.args)
+            else:
+                result = serve(self.args)
+            return result, [json.loads(line) for line in out.getvalue().splitlines()], audit.getvalue()
+
+    @staticmethod
+    async def submit(emit, target):
+        await emit(target, 1000, dict(status="HEALTHY", reason="http_ok", http_status=200,
+                                      duration_ms=1, observed_ms=1001))
+
+    def test_online_recovery_distinguishes_verification_from_resubmission(self):
+        import asyncio
+        import threading
+
+        real_ack = journal.Journal.ack
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.local["journal"]["path"] += "-next"
+                complete = threading.Event()
+                attempts = []
+
+                def append(row):
+                    attempts.append(row)
+                    if len(attempts) == 1:
+                        raise storage.Unavailable()
+
+                def ack(queue, row):
+                    real_ack(queue, row)
+                    complete.set()
+
+                async def schedule(targets, emit, stop):
+                    await self.submit(emit, targets[0])
+                    self.assertTrue(await asyncio.to_thread(complete.wait, 3))
+                    stop.set()
+
+                with patch.object(journal.Journal, "ack", ack):
+                    code, events, _ = self.run_service(schedule, append, verify=lambda _: same)
+                self.assertEqual(code, 0)
+                self.assertEqual(attempts, [attempts[0]] * (1 if same else 2))
+                initial, = [e for e in events if e["event"] == "observation"]
+                self.assertIs(initial["committed"], False)
+                self.assertEqual(initial["database"], "DB_DEGRADED")
+                replay, = [e for e in events if e["event"] == "replay"]
+                for key in ("observation_id", "sequence", "revision"):
+                    self.assertEqual(replay[key], initial[key])
+                self.assertEqual(replay["action"], "verified" if same else "resubmitted")
+                self.assertIs(replay["verified_only"], same)
+                self.assertIs(replay["committed"], True)
+                self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(replay["journal"]["pending"], 0)
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    report(replay, False)
+                self.assertIn("已确认原记录" if same else "已补交", out.getvalue())
+
+    def test_first_write_of_a_row_queued_during_backoff_is_not_a_resubmission(self):
+        import asyncio
+
+        for same in (True, False):
+            with self.subTest(same=same):
+                self.local["journal"]["path"] += "-next"
+                degraded, drained = asyncio.Event(), asyncio.Event()
+                writes, checks = [], []
+
+                def append(row):
+                    writes.append(row)
+                    if len(writes) == 1:
+                        raise storage.Unavailable()
+
+                def verify(row):
+                    checks.append(row)
+                    return same
+
+                def capture(event, as_json):
+                    report(event, as_json)
+                    if event["event"] == "recovery" and event["status"] == "DB_DEGRADED":
+                        degraded.set()
+                    if event["event"] == "replay" and event["sequence"] == 2:
+                        drained.set()
+
+                async def schedule(targets, emit, stop):
+                    await self.submit(emit, targets[0])
+                    await asyncio.wait_for(degraded.wait(), 3)
+                    await self.submit(emit, targets[0])
+                    await asyncio.wait_for(drained.wait(), 3)
+                    stop.set()
+
+                with patch("runtime.report", capture):
+                    code, events, _ = self.run_service(schedule, append, verify=verify)
+                self.assertEqual(code, 0)
+                a, b, first, second = [e for e in events if e["event"] in ("observation", "replay")]
+                self.assertEqual([e["sequence"] for e in (a, b, first, second)], [1, 2, 1, 2])
+                self.assertNotEqual(a["observation_id"], b["observation_id"])
+                self.assertEqual(checks, [writes[0]])
+                self.assertEqual([r["sequence"] for r in writes], [1, 2] if same else [1, 1, 2])
+                if not same:
+                    self.assertEqual(writes[0], writes[1])
+                for original, row, replay in ((a, writes[0], first), (b, writes[-1], second)):
+                    self.assertEqual(original["event"], "observation")
+                    self.assertIs(original["accepted_by_journal"], True)
+                    self.assertIs(original["committed"], False)
+                    self.assertEqual(original["database"], "DB_DEGRADED")
+                    self.assertEqual(len(row), 13)
+                    self.assertEqual(row, {key: original[key] for key in row})
+                    self.assertEqual(replay["event"], "replay")
+                    for key in ("observation_id", "sequence", "revision"):
+                        self.assertEqual(replay[key], original[key])
+                    self.assertIs(replay["committed"], True)
+                    self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(second["journal"]["pending"], 0)
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    report(second, False)
+                self.assertEqual(out.getvalue().splitlines()[0],
+                                 f"积压记录已首次写入 #2 配置版本 4 · {b['observation_id']}")
+                self.assertEqual(first["action"], "verified" if same else "resubmitted")
+                self.assertIs(first["verified_only"], same)
+                self.assertEqual(second["action"], "first_write")
+                self.assertIs(second["verified_only"], False)
+
+    def test_indeterminate_delivery_during_backoff_stays_protected_past_ttl(self):
+        import asyncio
+        import storage
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            await asyncio.sleep(0.1)
+            clock[0] += 200
+            await asyncio.sleep(0.6)
+            stop.set()
+
+        # Use a controllable clock; do not let a host UTC adjustment hide expiry.
+        clock = [10_000]
+
+        def unavailable(sample):
+            clock[0] += 1
+            raise storage.Unavailable()
+
+        def now():
+            return clock[0]
+
+        with patch("runtime.now_ms", now):
+            code, events, _ = self.run_service(schedule, unavailable, ttl_ms=100)
+        self.assertEqual(code, 0)
+        self.assertEqual(events[-1]["journal"]["expired_count"], 0)
+        self.assertEqual(events[-1]["journal"]["pending"], 1)
+        self.assertEqual(events[-1]["status"], "DB_DEGRADED")
+
+    def test_journal_collision_audited_at_cli_without_payload(self):
+        import storage
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            await self.submit(emit, targets[0])
+
+        identity = "39888480-b3ed-41cd-8ac4-44214ece4088"
+        code, events, audit = self.run_service(schedule, storage.Unavailable(), identity=identity)
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["reason"], "observation_conflict")
+        self.assertEqual(audit.strip(), f"observation_conflict observation_id={identity} sequence=2")
+
+    def test_shutdown_reports_first_sample_waiting_for_ack(self):
+        import asyncio
+        import threading
+        import storage
+
+        blocked = threading.Event()
+
+        def stalled(sample):
+            blocked.set()
+            threading.Event().wait(0.2)
+            raise storage.Unavailable()
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            self.assertTrue(await asyncio.to_thread(blocked.wait, 1))
+            stop.set()
+
+        code, events, _ = self.run_service(schedule, stalled)
+        self.assertEqual(code, 0)
+        observations = [row for row in events if row["event"] == "observation"]
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["status"], "HEALTHY")
+        self.assertIs(observations[0]["committed"], False)
+
+    def test_recovery_text_distinguishes_admission_and_loss_reasons(self):
+        stats = dict(pending=2, oldest_age_ms=30, gap_count=4, last_gap="ttl",
+                     expired_count=3, capacity_count=1)
+        event = dict(event="observation", target_id="api", observation_id="id", sequence=4,
+                     status="HEALTHY", reason="http_ok", last_valid_status="HEALTHY",
+                     last_success_ms=3, freshness="FRESH", committed=False,
+                     database="DB_DEGRADED", unconfirmed=2, journal=stats)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            for accepted in (True, False):
+                report(event | dict(accepted_by_journal=accepted), False)
+            report(event | dict(event="replay", revision=9, action="resubmitted"), False)
+        for label in ("已入队", "拒绝入队", "容量拒收 1", "过期 3", "配置版本 9"):
+            self.assertIn(label, output.getvalue())
+
+    def test_cancel_during_journal_write_reports_the_admission(self):
+        import asyncio
+        import threading
+        from journal import Journal
+
+        put = Journal.put
+        written, resume = threading.Event(), threading.Event()
+
+        def blocked(queue, sample, now):
+            accepted = put(queue, sample, now)
+            written.set()
+            resume.wait(2)
+            return accepted
+
+        async def schedule(targets, emit, stop):
+            task = asyncio.create_task(self.submit(emit, targets[0]))
+            self.assertTrue(await asyncio.to_thread(written.wait, 1))
+            stop.set()
+            task.cancel()
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        with patch.object(Journal, "put", blocked):
+            code, events, _ = self.run_service(schedule, lambda _: None)
+        self.assertEqual(code, 0)
+        self.assertEqual([event.get("sequence") for event in events if event["event"] == "observation"], [1])
+
+    def test_failed_admission_during_real_scheduler_shutdown_reports_gap(self):
+        import asyncio
+        import threading
+        from journal import JournalError
+        from scheduler import run
+
+        writing, resume = threading.Event(), threading.Event()
+        jobs = []
+
+        def fail_put(*args):
+            writing.set()
+            if not resume.wait(3):
+                raise AssertionError("Scheduler did not cancel the in-flight job")
+            raise JournalError("disk_full")
+
+        async def check(target):
+            jobs.append(asyncio.current_task())
+            return dict(status="HEALTHY", reason="http_ok", http_status=200, duration_ms=1)
+
+        async def schedule(targets, emit, stop):
+            task = asyncio.create_task(run(targets, emit, stop))
+            try:
+                self.assertTrue(await asyncio.to_thread(writing.wait, 1))
+                stop.set()  # Same event as the SIGTERM handler.
+                async with asyncio.timeout(1):
+                    while not jobs[0].cancelling():
+                        await asyncio.sleep(0)
+            finally:
+                resume.set()
+                await task
+
+        with patch("journal.Journal.put", fail_put), patch("http_provider.check", check):
+            code, events, _ = self.run_service(schedule, lambda _: self.fail("Unexpected delivery"))
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+        self.assertEqual(events[-1]["reason"], "disk_full")
+        self.assertIs(events[-1]["possible_gap"], True)
+
+    def test_ack_failure_while_stopping_is_not_silenced(self):
+        import asyncio
+        import threading
+        from journal import JournalError
+
+        writing = threading.Event()
+
+        def fail_ack(*args):
+            writing.set()
+            threading.Event().wait(0.15)
+            raise JournalError("journal_io")
+
+        async def schedule(targets, emit, stop):
+            await self.submit(emit, targets[0])
+            self.assertTrue(await asyncio.to_thread(writing.wait, 1))
+            stop.set()
+
+        with patch("journal.Journal.ack", fail_ack):
+            code, events, _ = self.run_service(schedule, lambda _: None)
+        self.assertEqual(code, 1)
+        self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+        self.assertEqual(events[-1]["reason"], "journal_io")
+        self.assertIs(events[-1]["possible_gap"], True)
+
+        rows = [event for event in events if event["event"] == "observation"]
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["committed"], True)
+        self.assertEqual(rows[0]["database"], "OK")
+        self.assertIs(rows[0]["journal_acked"], False)
+        self.assertEqual(rows[0]["unconfirmed"], 1)
+
+    def test_local_failure_does_not_blame_database_for_undelivered_second_target(self):
+        import asyncio
+        import threading
+
+        self.policy["targets"].append(self.policy["targets"][0] | dict(target_id="second"))
+        self.candidate["targets"].append(self.candidate["targets"][0] | dict(target_id="second"))
+        self.local["targets"].append(self.endpoint | dict(target_id="second"))
+        real_ack, real_stats = journal.Journal.ack, journal.Journal.stats
+        for ack_failed, stats_failed in ((True, False), (True, True), (False, True)):
+            with self.subTest(ack_failed=ack_failed, stats_failed=stats_failed):
+                self.local["journal"]["path"] += "-next"
+                started, release, attempted = threading.Event(), threading.Event(), threading.Event()
+                sent = []
+
+                def append(sample):
+                    sent.append(sample)
+                    started.set()
+                    self.assertTrue(release.wait(3))
+
+                async def schedule(targets, emit, stop):
+                    try:
+                        await self.submit(emit, targets[0])
+                        self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                        await self.submit(emit, targets[1])
+                    finally:
+                        release.set()
+                    await asyncio.wait_for(stop.wait(), 3)
+
+                def ack(queue, sample):
+                    attempted.set()
+                    if ack_failed:
+                        raise journal.JournalError("journal_io")
+                    real_ack(queue, sample)
+
+                def stats(queue, now):
+                    if stats_failed and attempted.is_set():
+                        raise journal.JournalError("journal_busy")
+                    return real_stats(queue, now)
+
+                with patch.object(journal.Journal, "ack", ack), patch.object(journal.Journal, "stats", stats):
+                    code, events, _ = self.run_service(schedule, append)
+                self.assertEqual(code, 1)
+                self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+                self.assertIs(events[-1]["possible_gap"], True)
+                self.assertEqual(events[-1]["reason"], "journal_io" if ack_failed else "journal_busy")
+                a, b = [e for e in events if e["event"] == "observation"]
+                self.assertEqual([s["observation_id"] for s in sent], [a["observation_id"]])
+                self.assertEqual((a["target_id"], b["target_id"]), ("api", "second"))
+                self.assertIs(a["committed"], True)
+                self.assertIs(a["journal_acked"], not ack_failed)
+                self.assertIs(b["committed"], False)
+                self.assertEqual((a["database"], b["database"]), ("OK", "OK"))
+                for event in (a, b):
+                    self.assertEqual(event["unconfirmed"], None if stats_failed else 2)
+                q = journal.Journal(**self.local["journal"], probe_id="runtime-test")
+                try:
+                    self.assertEqual(q.cursor, 2)
+                    ids = q._db.execute("SELECT id FROM queue ORDER BY seq").fetchall()
+                    self.assertEqual(ids, [(s["observation_id"],) for s in ((a, b) if ack_failed else (b,))])
+                finally:
+                    q.close()
+
+    def prepare_delivery(self, *, conflict=False):
+        from uuid import uuid4
+
+        self.local["journal"]["ttl_ms"] = 1
+        self.candidate["revision"] = 5
+        self.save()
+        first = dict(observation_id=str(uuid4()), probe_id="runtime-test", sequence=1,
+                     target_id="api", service_id="billing", revision=4, planned_ms=0,
+                     observed_ms=1, status="HEALTHY", reason="http_ok", http_status=200,
+                     duration_ms=1, stale_ms=2000)
+        q = journal.Journal(**self.local["journal"], probe_id="runtime-test")
+        try:
+            q.put(first, 0)
+            if conflict:
+                q.put(first | dict(sequence=2, observation_id=str(uuid4())), 0)
+            q.claim(0)
+            if conflict:
+                q.block(first)
+            return first, q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall()
+        finally:
+            q.close()
+
+    def cold_start(self, same):
+        with (patch.dict(os.environ, PROBING_MYSQL_PASSWORD="fixture"),
+              patch("storage.Store") as factory, patch("runtime.watch") as watch,
+              patch("sys.stdout", new_callable=io.StringIO) as output):
+            store = factory.return_value
+            store.verify.return_value = same
+            store.activate.return_value = 0
+            code = serve(self.args)
+            if code:
+                store.initialize.assert_not_called()
+                store.activate.assert_not_called()
+                watch.assert_not_called()
+            return code, [json.loads(line) for line in output.getvalue().splitlines()], store
+
+    def test_cold_replay_reports_original_revision_and_action_once(self):
+        for same in (False, True):
+            with self.subTest(same=same):
+                self.local["journal"]["path"] += "-next"
+                first, _ = self.prepare_delivery()
+                code, events, store = self.cold_start(same)
+                self.assertEqual(code, 0)
+                store.verify.assert_called_once_with(first)
+                if same:
+                    store.append.assert_not_called()
+                else:
+                    store.append.assert_called_once_with(first)
+                self.assertEqual([e["event"] for e in events], ["replay", "activated"])
+                replay, active = events
+                self.assertEqual(active["revision"], 5)
+                for key in ("observation_id", "sequence", "revision"):
+                    self.assertEqual(replay[key], first[key])
+                self.assertIs(replay["committed"], True)
+                self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(replay["action"], "verified" if same else "resubmitted")
+                self.assertIs(replay["verified_only"], same)
+                self.assertEqual(replay["journal"]["pending"], 0)
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    report(replay, False)
+                self.assertIn("已确认原记录" if same else "已补交", out.getvalue())
+                if same:
+                    self.assertNotIn("已补交", out.getvalue())
+
+    def test_cold_verified_ack_failure_retains_confirmation_and_head(self):
+        first, _ = self.prepare_delivery()
+        with patch.object(journal.Journal, "ack", side_effect=journal.JournalError("journal_io")):
+            code, events, store = self.cold_start(True)
+        self.assertEqual(code, 1)
+        store.append.assert_not_called()
+        replay, error = events
+        self.assertEqual(replay["observation_id"], first["observation_id"])
+        self.assertIs(replay["committed"], True)
+        self.assertIs(replay["journal_acked"], False)
+        self.assertEqual(replay["journal"]["pending"], 1)
+        self.assertEqual((error["status"], error["possible_gap"]), ("JOURNAL_ERROR", True))
+        code, events, store = self.cold_start(True)
+        self.assertEqual(code, 0)
+        store.verify.assert_called_once_with(first)
+        store.append.assert_not_called()
+        self.assertEqual(events[-1]["journal"]["pending"], 0)
+
+    def test_cold_ack_and_stats_failure_still_reports_the_database_receipt(self):
+        first, _ = self.prepare_delivery()
+        with (patch.object(journal.Journal, "ack", side_effect=journal.JournalError("journal_io")),
+              patch.object(journal.Journal, "stats", side_effect=journal.JournalError("journal_busy"))):
+            code, events, store = self.cold_start(False)
+        store.append.assert_called_once_with(first)
+        self.assertEqual(code, 1)
+        replay, error = events
+        self.assertEqual(replay["observation_id"], first["observation_id"])
+        self.assertIs(replay["committed"], True)
+        self.assertIs(replay["journal_acked"], False)
+        self.assertNotIn("journal", replay)
+        self.assertEqual((error["reason"], error["possible_gap"]), ("journal_io", True))
+
+    def test_ambiguous_conflict_marker_never_certifies_a_complete_block(self):
+        _, before = self.prepare_delivery(conflict=True)
+        marker = Path(self.local["journal"]["path"] + "-blocked")
+        original = marker.read_text()
+        value = json.loads(original)
+        for invalid in (json.dumps(dict(value, sequence=True)), json.dumps(dict(value, sequence=1.0)),
+                        json.dumps(dict(value, format=3.0)), '{"sequence":2,' + original[1:],
+                        r'{"sequen\u0063e":1,' + original[1:], json.dumps(dict(value, extra=1)),
+                        json.dumps({k: v for k, v in value.items() if k != "attempt"})):
+            with self.subTest(invalid=invalid):
+                marker.write_text(invalid)
+                code, events, store = self.cold_start(False)
+                self.assertEqual(code, 1)
+                store.verify.assert_not_called()
+                store.append.assert_not_called()
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["status"], "JOURNAL_ERROR")
+                self.assertIs(events[0]["possible_gap"], True)
+                self.assertEqual(marker.read_text(), invalid)
+                q = journal.Journal(**self.local["journal"], probe_id="runtime-test")
+                try:
+                    self.assertEqual(q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall(), before)
+                    self.assertEqual(q._db.execute("SELECT expired,capacity FROM state").fetchone(), (0, 0))
+                    self.assertEqual(q.cursor, 2)
+                finally:
+                    q.close()
+        marker.write_text(original)
+        code, events, _ = self.cold_start(False)
+        self.assertEqual(code, 1)
+        self.assertEqual((events[0]["status"], events[0]["possible_gap"]), ("FAILED", False))
+
+    def test_cold_accounting_failure_stops_new_revision_before_activation(self):
+        import sqlite3
+        from journal import Journal, JournalError
+        from uuid import uuid4
+        from runtime import replay_one
+        from unittest.mock import Mock
+
+        for fault in ("insert", "commit", "file_sync", "directory_sync",
+                      "combined_intent_marker", "first_update_marker", "first_commit_marker"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
+                options = dict(path=str(Path(root) / "queue.db"), max_bytes=65536,
+                               ttl_ms=1, probe_id="runtime-test")
+                q = Journal(**options)
+                first = dict(observation_id=str(uuid4()), probe_id="runtime-test", sequence=1,
+                             target_id="api", service_id="billing", revision=4, planned_ms=0,
+                             observed_ms=1, status="HEALTHY", reason="http_ok", http_status=200,
+                             duration_ms=1, stale_ms=2000)
+                second = first | dict(sequence=2, observation_id=str(uuid4()))
+                q.put(first, 0)
+                q.put(second, 0)
+                before = q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall()
+                q.claim(0)
+                q.release()
+                if fault == "insert":
+                    q._db.execute("CREATE TEMP TRIGGER deny_block BEFORE INSERT ON blocked BEGIN SELECT RAISE(FAIL, 'insert'); END")
+                if fault == "combined_intent_marker":
+                    q._db.execute("""CREATE TEMP TRIGGER deny_conflict_intent BEFORE UPDATE OF phase ON delivery
+                                    WHEN new.phase='conflict' BEGIN SELECT RAISE(FAIL, 'intent'); END""")
+                if fault == "first_update_marker":
+                    q._db.execute("""CREATE TEMP TRIGGER deny_first BEFORE UPDATE OF phase ON delivery
+                                    WHEN new.phase='conflict_pending' BEGIN SELECT RAISE(FAIL, 'first'); END""")
+                inserted = [False]
+                denied = []
+                def deny_commit(action, arg1, arg2, database, source):
+                    if fault == "first_commit_marker" and action == sqlite3.SQLITE_UPDATE and arg1 == "delivery":
+                        inserted[0] = True
+                    elif action == sqlite3.SQLITE_INSERT and arg1 == "blocked":
+                        inserted[0] = True
+                    if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT" and inserted[0]:
+                        denied.append(arg1)
+                        inserted[0] = False
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+                if fault in ("commit", "first_commit_marker"):
+                    q._db.set_authorizer(deny_commit)
+                sync = "journal.os.fsync" if fault == "file_sync" else "journal.Journal._sync_directory"
+                from contextlib import nullcontext
+                attempted = []
+                if fault.endswith("_marker"):
+                    marker = Path(options["path"] + "-blocked")
+                    real_open = journal.os.open
+                    def fail_marker(path, flags, mode=0o777):
+                        if Path(path) == marker:
+                            attempted.append(path)
+                            raise OSError("marker")
+                        return real_open(path, flags, mode)
+                    injected = patch("journal.os.open", side_effect=fail_marker)
+                else:
+                    injected = patch(sync, side_effect=OSError("sync")) if "sync" in fault else nullcontext()
+                store = Mock()
+                store.verify.side_effect = storage.Conflict("observation_conflict")
+                with injected, self.assertRaises(JournalError):
+                    replay_one(q, store, 0)
+                q._db.set_authorizer(None)
+                store.verify.assert_called_once_with(first)
+                if fault in ("commit", "first_commit_marker"):
+                    self.assertEqual(denied, ["COMMIT"])
+                if fault.endswith("_marker"):
+                    self.assertEqual(attempted, [marker])
+                    self.assertFalse(marker.exists())
+                if fault.startswith("first_"):
+                    self.assertEqual(q._db.execute("SELECT phase FROM delivery").fetchone(), ("inflight",))
+                    self.assertEqual(Path(options["path"] + "-guard").read_bytes()[:1], b"1")
+                q.close()
+                self.local["journal"] = options.copy()
+                del self.local["journal"]["probe_id"]
+                self.candidate["revision"] = 5
+                self.save()
+                for same in (False, True):
+                    with (patch.dict(os.environ, {"PROBING_MYSQL_PASSWORD": "fixture"}),
+                          patch("storage.Store") as store_class, patch("runtime.watch") as watch,
+                          patch("sys.stdout", new_callable=io.StringIO) as output):
+                        db = store_class.return_value
+                        db.verify.return_value = same
+                        self.assertEqual(serve(self.args), 1)
+                    event = json.loads(output.getvalue())
+                    self.assertEqual(event["status"], "JOURNAL_ERROR")
+                    self.assertIs(event["possible_gap"], True)
+                    db.activate.assert_not_called()
+                    db.initialize.assert_not_called()
+                    db.verify.assert_not_called()
+                    db.append.assert_not_called()
+                    watch.assert_not_called()
+                q = Journal(**options)
+                try:
+                    with self.assertRaises(JournalError):
+                        q.peek(10000)
+                    self.assertEqual(q._db.execute("SELECT * FROM queue ORDER BY seq").fetchall(), before)
+                    self.assertEqual(q._db.execute("SELECT expired FROM state").fetchone(), (0,))
+                    self.assertEqual(q.cursor, 2)
+                finally:
+                    q.close()

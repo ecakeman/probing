@@ -1,9 +1,10 @@
-"""P1-B acceptance against the CI zipapp and isolated MySQL, without Client."""
+"""P1-B/C acceptance against the CI zipapp and isolated MySQL, without Client."""
 
 import json
 import os
 import selectors
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 import capabilities
 
@@ -27,6 +29,10 @@ FIELDS = (
     "observation_id", "probe_id", "sequence", "target_id", "service_id", "revision",
     "planned_ms", "observed_ms", "status", "reason", "http_status", "duration_ms", "stale_ms",
 )
+
+
+def epoch_ms():
+    return time.time_ns() // 1_000_000
 
 
 class JsonProcess:
@@ -149,13 +155,10 @@ class ControlledHTTP(HTTPServer):
 
     def switch(self, mode):
         with self.lock:
-            # Finish any request admitted under the previous mode before the
-            # phase changes. A restarted Probe must not inherit its response.
             if not self.lock.wait_for(lambda: not self.request_active, timeout=1):
                 raise AssertionError("Previous HTTP request did not finish before the next phase")
             self.mode = mode
             self.phase += 1
-            # A fixture generation marker is independent of UTC clock corrections.
             return self.phase
 
     def begin_session(self):
@@ -176,10 +179,9 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.lock:
             mode = self.server.mode
-            generation = self.server.phase
             self.server.session_requests += 1
-            ordinal = self.server.session_requests
-            self.server.requests.append((self.server.session, ordinal, generation, mode))
+            self.server.requests.append((self.server.session, self.server.session_requests,
+                                         self.server.phase, mode))
         if self.path == "/health" and mode == "timeout":
             self.server.stopping.wait(TIMEOUT_EOF_MS / 1000)
             return
@@ -221,8 +223,11 @@ class MySQLAcceptanceTest(unittest.TestCase):
             }],
         }), encoding="utf-8")
         self.write_config(7)
+        # TemporaryDirectory is private; every process reads the same path and identity.
+        self.journal = {"path": str(self.root / "recovery.sqlite3"), "max_bytes": 1 << 20,
+                        "ttl_ms": 600_000}
         self.local.write_text(json.dumps({
-            "schema_version": 1, "probe_id": PROBE_ID, "mysql": {
+            "schema_version": 1, "probe_id": PROBE_ID, "journal": self.journal, "mysql": {
                 "unix_socket": str(self.link), "user": "probing", "database": "probing",
             }, "targets": [{
                 "target_id": "health-1", "service_id": "api",
@@ -254,9 +259,9 @@ class MySQLAcceptanceTest(unittest.TestCase):
                    "--json"]
         if initialize:
             command.append("--init-db")
-        fixture_session = self.server.begin_session()
+        proc_session = self.server.begin_session()
         proc = JsonProcess(command, self.root, self.deadline)
-        proc.fixture_session = fixture_session
+        proc.fixture_session = proc_session
         proc.activation_sequence = None
         self.addCleanup(proc.close)
         return proc
@@ -290,47 +295,59 @@ class MySQLAcceptanceTest(unittest.TestCase):
         event = proc.next_event(time.monotonic() + 4)
         self.assertEqual(event.get("event"), "activated")
         self.assertEqual(event.get("revision"), 7)
-        self.assertIs(type(event.get("sequence")), int)
-        proc.activation_sequence = event["sequence"]
+        proc.activation_sequence = event.get("sequence")
         digest = event.get("config_hash")
         self.assertIsInstance(digest, str)
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
         return digest
 
-    def observation(self, proc, phase, mode, status, database="OK"):
-        deadline = time.monotonic() + 4
+    def observation(self, proc, boundary, mode, status, database="OK", *,
+                    deadline=None, expected_sequence=None):
+        if deadline is None:
+            deadline = min(self.deadline, time.monotonic() + 4)
         while True:
             event = proc.next_event(deadline)
-            if event.get("event") == "observation":
-                self.assertTrue(set(FIELDS).issubset(event))
-                self.assertIs(type(event["planned_ms"]), int)
-                if event["status"] in ("HEALTHY", "UNHEALTHY"):
-                    self.assertEqual(event["last_valid_status"], event["status"])
-                    success_ms = event["last_success_ms"]
-                    self.assertIs(type(success_ms), int)
-                    self.assertGreater(success_ms, 0)
-                    if event["status"] == "HEALTHY":
-                        # UTC wall-clock corrections may move backward during a
-                        # check, so compare identities rather than time order.
-                        self.assertEqual(success_ms, event["observed_ms"])
-                    elif self.last_valid is not None:
-                        # UTC wall time may move backward when the system clock
-                        # is corrected. An unhealthy sample must still preserve
-                        # the last recorded success exactly.
-                        self.assertEqual(success_ms, self.last_valid[1],
-                                         "An unhealthy sample changed last success")
-                    self.last_valid = (event["status"], success_ms)
-                ordinal = sum(1 for prior in proc.history
-                              if prior.get("event") == "observation"
-                              and prior["sequence"] > proc.activation_sequence
-                              and prior["sequence"] <= event["sequence"]
-                              and prior["status"] != "SKIPPED")
-                request = self.server.request_for(proc.fixture_session, ordinal)
-                if event["status"] == status and request == (phase, mode):
-                    break
-        self.assertEqual(event.get("database"), database)
+            if event.get("event") == "replay":
+                self.assertIs(event.get("committed"), True)
+                self.check_journal_stats(event)
+                continue  # Replay reports are not new observations or proof of a commit.
+            if event.get("event") == "recovery":
+                self.assertIn(event.get("status"), ("OK", "DB_DEGRADED"))
+                self.check_journal_stats(event)
+                continue
+            self.assertEqual(event.get("event"), "observation")
+            self.assertIs(event.get("accepted_by_journal"), True)
+            self.assertTrue(set(FIELDS).issubset(event))
+            self.assertIs(type(event["planned_ms"]), int)
+            self.check_journal_stats(event)
+            ordinal = sum(1 for prior in proc.history if prior.get("event") == "observation"
+                          and prior["sequence"] > proc.activation_sequence
+                          and prior["sequence"] <= event["sequence"]
+                          and prior["status"] != "SKIPPED")
+            request = self.server.request_for(proc.fixture_session, ordinal)
+            self.assertIsNotNone(request, "Missing HTTP request generation")
+            self.assertEqual(request, (boundary, mode), "HTTP request generation/session mismatch")
+            _phase, response = request
+            if event["status"] in ("HEALTHY", "UNHEALTHY"):
+                self.assertEqual(event["last_valid_status"], event["status"])
+                success_ms = event["last_success_ms"]
+                self.assertIs(type(success_ms), int)
+                self.assertGreater(success_ms, 0)
+                if event["status"] == "HEALTHY":
+                    # UTC may step backwards. Identity and order come from the
+                    # request index and sequence; success time belongs to this row.
+                    self.assertEqual(success_ms, event["observed_ms"])
+                elif self.last_valid is not None:
+                    self.assertEqual(success_ms, self.last_valid[1])
+                self.last_valid = (event["status"], success_ms)
+            if event["status"] == status and request == (boundary, mode):
+                break
+        actual_database = event.get("database")
+        self.assertIn(actual_database, ("OK", "DB_DEGRADED"))
+        if database is not None:
+            self.assertEqual(actual_database, database)
         self.assertEqual(event["status"], status)
-        self.assertIs(event["committed"], database == "OK")
+        self.assertIs(event["committed"], actual_database == "OK")
         http_status = mode if type(mode) is int else None
         self.assertIs(type(event["http_status"]), type(http_status))
         self.assertEqual(event["http_status"], http_status)
@@ -342,10 +359,17 @@ class MySQLAcceptanceTest(unittest.TestCase):
         for name in ("sequence", "revision", "observed_ms", "duration_ms", "stale_ms"):
             self.assertIs(type(event[name]), int, name)
         self.assertGreater(event["sequence"], self.last_sequence)
+        if expected_sequence is not None:
+            self.assertEqual(event["sequence"], expected_sequence,
+                             "First new observation must follow the stopped journal cursor")
         self.last_sequence = event["sequence"]
         self.assertEqual((event["probe_id"], event["target_id"], event["service_id"],
                           event["revision"], event["stale_ms"]),
                          (PROBE_ID, "health-1", "api", 7, 3000))
+        # Wall-clock corrections can move UTC observed time before the planned
+        # timestamp; cadence ordering is asserted by the monotonic scheduler.
+        # Do not compare UTC observations with the current wall clock; NTP/RTC
+        # corrections are allowed. Monotonic scheduler ordering is checked above.
         self.assertGreaterEqual(event["duration_ms"], 0)
         self.assertLess(event["duration_ms"], INTERVAL_MS)
         if mode == "timeout":
@@ -360,45 +384,108 @@ class MySQLAcceptanceTest(unittest.TestCase):
             self.assertEqual(event["last_success_ms"], previous_success_ms)
         self.assertIsInstance(event["reason"], str)
         self.assertRegex(event["reason"], r"^[a-z][a-z0-9_]*$")
-        ordinal = sum(1 for prior in proc.history
-                      if prior.get("event") == "observation"
-                      and prior["sequence"] > proc.activation_sequence
-                      and prior["sequence"] <= event["sequence"]
-                      and prior["status"] != "SKIPPED")
-        self.assertEqual(self.server.request_for(proc.fixture_session, ordinal), (phase, mode),
-                         "The observation did not match this phase's HTTP request")
-        self.check_durable(event)
+        # A buffered unconfirmed event may already have been replayed if
+        # the link is up; absence is only required during a forced outage.
+        if event["committed"] or database == "DB_DEGRADED":
+            self.check_durable(event, count=int(event["committed"]))
         return event
 
-    def check_durable(self, event):
+    def check_journal_stats(self, event):
+        stats = event.get("journal")
+        self.assertIsInstance(stats, dict)
+        self.assertTrue({"pending", "gap_count", "oldest_age_ms", "last_gap"} <= stats.keys())
+        self.assertIs(type(stats["pending"]), int)
+        self.assertGreaterEqual(stats["pending"], 0)
+        self.assertIs(type(stats["gap_count"]), int)
+        self.assertEqual(stats["gap_count"], 0, "The short outage must not lose samples")
+        self.assertIsInstance(stats["last_gap"], (str, type(None)))
+        if stats["pending"] or stats["oldest_age_ms"] is not None:
+            self.assertIs(type(stats["oldest_age_ms"]), int)
+            self.assertGreaterEqual(stats["oldest_age_ms"], 0)
+        if event.get("database") == "DB_DEGRADED":
+            self.assertGreater(stats["pending"], 0, "The unconfirmed sample was not queued")
+
+    def check_durable(self, event, *, count):
         # Two different keys must identify exactly one identical sample; when
         # degraded neither key may exist while the real fixture remains online.
         columns = ", ".join(f"`{field}`" for field in FIELDS)
         expected = tuple(event[field] for field in FIELDS)
         for clause, args in (("observation_id=%s", (event["observation_id"],)),
-                             ("probe_id=%s AND `sequence`=%s", (PROBE_ID, event["sequence"]))):
+                             ("probe_id=%s AND `sequence`=%s", (event["probe_id"], event["sequence"]))):
             rows = self.query("SELECT " + columns + " FROM observations WHERE " + clause, args)
-            self.assertEqual(len(rows), int(event["committed"]), "Unexpected durable row count")
+            self.assertEqual(len(rows), count, "Unexpected durable row count")
             if rows:
                 for field, persisted, observed in zip(FIELDS, rows[0], expected, strict=True):
                     self.assertTrue(persisted == observed, f"MySQL differs in {field}")
+
+    def wait_for_recovery(self, proc, *samples, first=None, deadline=None):
+        if deadline is None:
+            deadline = min(self.deadline, time.monotonic() + 4)
+        if first is not None and not first["committed"]:
+            samples += (first,)  # New samples queued during startup must survive too.
+        for sample in samples:
+            # The original key must appear independently of stdout and new samples.
+            while time.monotonic() < deadline:
+                rows = self.query("SELECT observation_id FROM observations WHERE observation_id=%s",
+                                  (sample["observation_id"],))
+                if rows:
+                    self.check_durable(sample, count=1)
+                    self.assertLess(time.monotonic(), deadline, "Replay exceeded its deadline")
+                    break
+                self.assertIsNone(proc.proc.poll(), "Probe exited before replay reached MySQL")
+                proc.pump(deadline)
+            else:
+                self.fail(f"Observation {sample['observation_id']} did not reach MySQL "
+                          "before the replay deadline")
+
+        # Recovery may emit unconfirmed observations before it catches up. Use
+        # buffered events too; don't require a fresh tick after the SELECTs.
+        while first is None or not first["committed"]:
+            first = self.observation(proc, self.server.phase, 200, "HEALTHY", database=None, deadline=deadline)
+
+    def stopped_journal_state(self, proc):
+        from journal import Journal
+
+        # The Probe has fully exited. Never open the single-writer journal concurrently.
+        self.assertEqual(proc.proc.poll(), 0)
+        self.assertTrue(Path(self.journal["path"]).is_file(), "No persisted journal after SIGTERM")
+        journal = Journal(**self.journal, probe_id=PROBE_ID)
+        try:
+            stats = journal.stats(epoch_ms())
+            self.assertIs(type(stats["gap_count"]), int)
+            self.assertEqual(stats["gap_count"], 0, "The short outage must not lose samples")
+            self.assertIs(type(stats["pending"]), int)
+            self.assertIs(type(journal.cursor), int)
+            return journal.cursor, stats["pending"]
+        finally:
+            journal.close()
+
+    def stop_and_check_drained(self, proc):
+        proc.finish(0, terminate=True)
+        cursor, pending = self.stopped_journal_state(proc)
+        self.assertEqual(pending, 0, "Recovery left unacknowledged samples in the journal")
+        maximum = self.max_sequence()
+        self.assertIs(type(maximum), int)
+        self.assertGreaterEqual(maximum, self.last_sequence)
+        self.assertEqual(cursor, maximum, "Drained journal cursor must match MySQL")
+        self.last_sequence = maximum
 
     def max_sequence(self):
         return self.query("SELECT MAX(`sequence`) FROM observations WHERE probe_id=%s",
                           (PROBE_ID,))[0][0]
 
-    def test_real_http_mysql_restart_rejection_and_outage(self):
-        # An unavailable socket must prevent activation and any HTTP request.
-        self.link.unlink()
-        startup_outage = self.start()
-        startup = startup_outage.next_event(time.monotonic() + 4)
-        self.assertEqual(startup, {"event": "startup", "status": "DB_DEGRADED",
-                                   "activated": None})
-        startup_outage.finish(1)
-        self.assertFalse(any(session == startup_outage.fixture_session
-                             for session, *_ in self.server.requests))
-        self.link.symlink_to(self.socket)
+    def test_startup_outage_exits_without_activation_or_http(self):
+        self.link.unlink()  # Only this fixture's link, never the MySQL socket.
+        for initialize in (False, True):
+            with self.subTest(initialize=initialize):
+                proc = self.start(initialize=initialize)
+                self.assertEqual(proc.next_event(time.monotonic() + 4),
+                                 {"event": "startup", "status": "DB_DEGRADED", "activated": None})
+                proc.finish(1)
+                self.assertFalse(proc.events, "Startup outage emitted extra events")
+                self.assertEqual(self.server.requests, [], "Probe sampled before activation")
 
+    def test_real_http_mysql_restart_rejection_and_outage(self):
         proc = self.start(initialize=True)
         digest = self.activate(proc)
         self.observation(proc, self.server.switch(200), 200, "HEALTHY")
@@ -436,8 +523,105 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.assertEqual(self.activate(proc), digest)
         self.observation(proc, self.server.switch(200), 200, "HEALTHY")
         self.link.unlink()  # Only remove our link; never touch the original socket.
-        self.observation(proc, self.server.switch(200), 200, "HEALTHY", "DB_DEGRADED")
+        online = self.observation(proc, self.server.switch(200), 200, "HEALTHY", "DB_DEGRADED")
         self.link.symlink_to(self.socket)
-        self.observation(proc, self.server.switch(200), 200, "HEALTHY")
+        self.wait_for_recovery(proc, online)
+        self.stop_and_check_drained(proc)
+
+        # Verify online recovery on disk before a different process can drain it.
+        proc = self.start()
+        self.assertEqual(self.activate(proc), digest)
+        self.observation(proc, self.server.phase, 200, "HEALTHY")
+        self.link.unlink()
+        offline = self.observation(proc, self.server.switch(200), 200, "HEALTHY", "DB_DEGRADED")
         proc.finish(0, terminate=True)
+        # Keep the socket link absent through shutdown and verify the original
+        # observation again via the independent connection before restarting.
+        self.check_durable(offline, count=0)
+        cursor, pending = self.stopped_journal_state(proc)
+        self.assertGreater(pending, 0, "No pending sample survived SIGTERM")
+        self.assertGreaterEqual(cursor, offline["sequence"])
+        maximum = self.max_sequence()
+        self.assertIs(type(maximum), int)
+        self.assertGreater(cursor, maximum, "Outage must advance the cursor beyond MySQL")
+        self.last_sequence = cursor
+
+        self.link.symlink_to(self.socket)
+        proc = self.start()
+        replay = proc.next_event(time.monotonic() + 4)
+        self.assertEqual(replay["event"], "replay")
+        for key in ("observation_id", "sequence", "revision"):
+            self.assertEqual(replay[key], offline[key])
+        self.assertIs(replay["committed"], True)
+        self.assertEqual(replay["action"], "resubmitted")
+        self.assertIs(replay["verified_only"], False)
+        self.assertIs(replay["journal_acked"], True)
+        self.check_journal_stats(replay)
+        self.assertEqual(self.activate(proc), digest)
+        deadline = min(self.deadline, time.monotonic() + 4)
+        # Take the first new observation, even if it was already buffered.
+        first = self.observation(proc, self.server.phase, 200, "HEALTHY", database=None,
+                                 expected_sequence=cursor + 1, deadline=deadline)
+        self.wait_for_recovery(proc, offline, first=first, deadline=deadline)
+        self.stop_and_check_drained(proc)
+        self.check_durable(online, count=1)
+        self.check_durable(offline, count=1)
+        self.assertEqual([e for e in proc.history if e.get("event") == "replay"
+                          and e["observation_id"] == offline["observation_id"]], [replay])
         self.assertLess(time.monotonic(), self.deadline)
+
+    def test_legacy_full_journal_refuses_startup_without_mutation_or_probe(self):
+        """A full pre-block-table journal is preserved and refused before activation/HTTP."""
+        probe_id = "old-full-" + uuid4().hex[:12]
+        path = self.root / "legacy-full.db"
+        db = sqlite3.connect(path)
+        db.execute("PRAGMA page_size=4096")
+        db.execute("PRAGMA max_page_count=16")
+        db.execute("CREATE TABLE state (probe TEXT, cursor INTEGER, pending INTEGER, capacity INTEGER, expired INTEGER, last_gap TEXT) STRICT")
+        db.execute("INSERT INTO state VALUES (?,0,0,0,0,NULL)", (probe_id,))
+        db.execute("CREATE TABLE queue (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL, enqueued INTEGER NOT NULL) STRICT")
+        db.execute("CREATE INDEX expiry ON queue(enqueued)")
+        seq = 0
+        while True:
+            seq += 1
+            identity = str(uuid4())
+            body = json.dumps({"target_id": "health-1", "service_id": "api", "revision": 7,
+                               "planned_ms": 1000 + seq, "observed_ms": 1001 + seq,
+                               "status": "HEALTHY", "reason": "http_ok", "http_status": 200,
+                               "duration_ms": 1, "stale_ms": 3000}, sort_keys=True, separators=(",", ":"))
+            try:
+                with db:
+                    db.execute("INSERT INTO queue VALUES (?, ?, ?, 0)", (seq, identity, body))
+                    db.execute("UPDATE state SET cursor=?, pending=pending+1", (seq,))
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+                    raise
+                seq -= 1
+                break
+        self.assertEqual(db.execute("PRAGMA page_count").fetchone()[0], 16)
+        db.close()
+        path.chmod(0o600)
+        before = path.read_bytes()
+        info = path.stat()
+        with self.server.lock:
+            request_count = len(self.server.requests)
+        self.local.write_text(json.dumps({
+            "schema_version": 1, "probe_id": probe_id,
+            "journal": {"path": str(path), "max_bytes": 65536, "ttl_ms": 1},
+            "mysql": {"unix_socket": str(self.link), "user": "probing", "database": "probing"},
+            "targets": [{"target_id": "health-1", "service_id": "api",
+                           "port": self.server.server_port, "path": "/health",
+                           "healthy_code": 200, "stale_ms": 3000}],
+        }), encoding="utf-8")
+        proc = self.start()
+        failure = proc.next_event(time.monotonic() + 2)
+        self.assertEqual((failure.get("event"), failure.get("status"), failure.get("possible_gap")),
+                         ("recovery", "JOURNAL_ERROR", True))
+        self.assertEqual(failure.get("reason"), "disk_full")
+        proc.finish(1)
+        self.assertFalse(any(event.get("event") == "activated" for event in proc.history))
+        with self.server.lock:
+            self.assertEqual(len(self.server.requests), request_count)
+        self.assertEqual(path.read_bytes(), before)
+        after = path.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (info.st_size, info.st_mtime_ns))
