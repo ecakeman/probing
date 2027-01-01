@@ -39,6 +39,7 @@ P1B = {
 }
 P1C = {"probe/src/journal.py", "probe/tests/test_journal.py", "probe/tests/test_replay.py"}
 P1D = {"probe/src/health.py", "probe/tests/test_health.py"}
+P1E = {"probe/src/https_provider.py", "probe/tests/test_https.py"}
 P1A_IDS = {"F-01", "F-02", "F-03", "F-06", "F-11", "R-03"}
 P1B_IDS = P1A_IDS | {"F-05", "R-01"}
 PHASES = {
@@ -46,6 +47,7 @@ PHASES = {
     "P1-B": (P1B, P1B_IDS),
     "P1-C": (P1C, P1B_IDS | {"R-02", "G-05", "G-06"}),
     "P1-D": (P1D, P1B_IDS | {"R-02", "G-06"}),
+    "P1-E": (P1E, P1B_IDS | {"R-02", "G-06"}),
 }
 # Delivery order defines the complete set of required predecessor files.
 PROBE = set()

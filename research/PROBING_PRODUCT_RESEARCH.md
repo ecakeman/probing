@@ -584,6 +584,12 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 
 已提交而本机 ACK 失败时，对应的 `replay` 或新样本 `observation` 报 `committed=true`、`journal_acked=false`、`health.database=OK` 和 `delivery.ack_failed=true`。新样本直接首写的文本在对应观测行标明已提交和版本，紧接 ACK 未确认提示。统计同时失败时省略日志读数、积压未知。其余未交付样本各自报未确认。`recovery` 终报保留首错、JOURNAL_ERROR 和可能缺口，非零退出并按 §10.1 保全现场。
 
+#### 10.3 回环 HTTPS Provider 候选（P1-E）
+
+P1-E 在完整 A/B/C/D 基线上单独增加 HTTPS Provider。仅允许管理员明确授权的本机回环目标和 GET；候选配置不得指定或改变信任根、关闭证书验证、放宽到任意 URL、跟随跳转或降级为明文，且既有 HTTP 配置保持兼容。验证证书链与目标身份，连接、TLS 握手、请求、读取及正常关闭共用目标总时限；信任失败、身份不符、握手失败或超时记为 UNAVAILABLE，保留最近有效状态。可信端点的 HTTP 状态按目标期望判定。
+
+P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_https.py`。接入 HTTPS 所需的能力声明、配置校验、调度、健康统计及相关测试可在已纳管的 Probe 文件中修改，沿用 §10.1 的目标授权与预算和 §10.2 的统计口径。实现 PR 按 §11.1–2 验真实回环 TLS、错误信任与身份、超时、响应限制、并发、MySQL 写入及 C 恢复。测试密钥只在临时目录生成并清理。
+
 ### Phase 2：与 Client 的客户网内协议
 
 输出：一次性配对、身份证书和吊销；能力发现；ConfigRevision validate/stage/activate；受权限控制的 Client API；v1 Client 通过 SSH `-L` 查看 Probe health、Episodes、reports 并提交操作，LAN/VPN TLS 作为后续替代 transport；配置 revision/hash ACK、游标分页、并发配置写入和重连恢复测试。Phase 2 使用明确标注的样例验证 Episode 与报告接口，Phase 3 验真实数据链路。Observation、state、Episode、diagnosis 不经 Client 转发。
@@ -660,6 +666,7 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 - [ ] 独立复核检查正文语义、变更范围、自测证据和回退路径。PR 检查通过后才合入，默认分支复验；任何检查失败都不能作为下一阶段的验收证据。
 - [ ] 依赖 PR 写明直接基线、前置检查和恢复条件；分支预验、转到 main 后的检查与合入复验分别留证。开发执行者到 CD 入口停止。
 - [ ] 空仓库阶段只能证明文档与流程检查有效。无可构建组件不报产品构建成功；没有受保护标签、实包与验收证据不发布。
+- [ ] P0 HTTPS 规则复验 D 归档，检查 P1-E 的完整前序、§10.3 两个新增路径、三文档登记及逐文件测试发现。验证修改既有文件接入 HTTPS 能通过范围检查，新增第三个路径、删除旧批次或混改治理均被拒绝。独立复核逐项核对既有文件改动与本批任务的关联，HTTPS 行为由实现 PR 验收。
 
 **P1-A 交接**：[PR #2 合入后复验](https://github.com/ecakeman/probing/actions/runs/52294291672)覆盖三文档；规则 PR 用临时样本验证检查会拒绝缺失、跳过或失败的测试。仅后续真实实现 PR 的构建、自检与独立复核可作为 A 的验收证据。 [PR #3 合入复验](https://github.com/ecakeman/probing/actions/runs/52319848099)已完成。A 的实现按发布方案 §4.1.1 从提交构建临时归档，使用归档运行命令、校验正反例和离线自检；不作为 B/C 或整版验收。
 
