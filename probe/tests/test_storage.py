@@ -166,7 +166,7 @@ class StorageTest(unittest.TestCase):
         queue_holder = [None]
         pool_holder = [None]
 
-        async def replay_scheduler(targets, emit, stop):
+        async def replay_scheduler(targets, emit, stop, *, health):
             for index, reason in enumerate(reasons):
                 observed = time.time_ns() // 1_000_000
                 await emit(targets[0], observed - 10, {
@@ -259,7 +259,7 @@ class StorageTest(unittest.TestCase):
                     return original_ack(sample)
                 queue.ack = fail_first_ack
 
-                async def one_tick(targets, emit, stop):
+                async def one_tick(targets, emit, stop, *, health):
                     await emit(targets[0], now - 10, queued)
                     deadline = time.monotonic() + 2
                     while time.monotonic() < deadline and not failed[0]:
@@ -317,7 +317,7 @@ class StorageTest(unittest.TestCase):
         args = SimpleNamespace(config="candidate", policy=["policy"], local=["local"],
                                json=True, init_db=False)
 
-        async def collide(config, sequence, previous, store, output, journal, pool):
+        async def collide(config, sequence, previous, store, output, journal, pool, health):
             store.append(first | mutation)
 
         root = tempfile.TemporaryDirectory()

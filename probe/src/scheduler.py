@@ -6,8 +6,10 @@ from itertools import count
 
 import http_provider
 from capabilities import MAX_TARGETS
+from health import Health
 
 
+CONCURRENCY = 4
 # Allow an observation and two skipped ticks through a short write stall.
 _MAX_JOBS_PER_TARGET = 3
 
@@ -16,7 +18,7 @@ def _now_ms():
     return time.monotonic_ns() // 1_000_000
 
 
-async def run(targets, emit, stop, *, concurrency=4):
+async def run(targets, emit, stop, *, concurrency=CONCURRENCY, health=None):
     """Bound outstanding results and admit at most one GET per target at a time."""
     if type(concurrency) is not int or concurrency < 1:
         raise ValueError("concurrency must be a positive integer")
@@ -28,6 +30,11 @@ async def run(targets, emit, stop, *, concurrency=4):
     intervals = [t["budget"]["interval_ms"] for t in targets]
     if any(type(ms) is not int or ms <= 0 for ms in intervals):
         raise ValueError("interval_ms must be a positive integer")
+
+    if health is None:
+        health = Health(concurrency)
+    else:
+        health.concurrency = concurrency
 
     due = []
     turns = count()
@@ -42,11 +49,18 @@ async def run(targets, emit, stop, *, concurrency=4):
             return
         target = targets[index]
         if skip_reason is None:
+            health.started_check()
             try:
                 result = await http_provider.check(target)
             finally:
                 checking.remove(index)
+                health.in_flight -= 1
+            if result["reason"] == "timeout":
+                health.timeouts += 1
         else:
+            # A slow write on one target is not saturation of the GET slots.
+            if skip_reason == "concurrency_limit":
+                health.skipped += 1
             result = {"status": "SKIPPED", "reason": skip_reason,
                       "http_status": None, "duration_ms": 0}
         # Capture completion before a slow DB writer can delay this result.

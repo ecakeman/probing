@@ -94,7 +94,18 @@ def _open(path, max_bytes, resources):
     applied = db.execute(f"PRAGMA max_page_count={limit}").fetchone()[0]
     if path.stat().st_size > max_bytes or applied != limit:
         raise JournalError("capacity_too_small")
-    return db
+    return db, limit * page_size
+
+
+def _size(path, *, missing=None):
+    """A failed telemetry read must not interrupt the writer or follow links."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return missing
+    except OSError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
 
 
 def _integer(value, low=0, high=2**63 - 1):
@@ -148,7 +159,8 @@ class Journal:
             guard_present = self._guard_path.exists()
             if (marker_present or guard_present) and (not self._path.exists() or self._path.stat().st_size == 0):
                 raise JournalError("blocked_evidence_incomplete")
-            self._db = db = _open(Path(path), max_bytes, resources)
+            db, self._limit = _open(Path(path), max_bytes, resources)
+            self._db = db
             empty = db.execute("PRAGMA page_count").fetchone()[0] == 0
             with db:
                 db.execute("BEGIN EXCLUSIVE")
@@ -473,6 +485,8 @@ class Journal:
             blocked = self._db.execute("SELECT seq, id, reason FROM blocked ORDER BY seq LIMIT 1").fetchone()
             return {"pending": pending, "gap_count": capacity + expired, "last_gap": reason,
                     "capacity_count": capacity, "expired_count": expired,
+                    "file_bytes": _size(self._path), "limit_bytes": self._limit,
+                    "rollback_bytes": _size(str(self._path) + "-journal", missing=0), "ttl_ms": self._ttl,
                     "oldest_age_ms": max(0, now_ms - oldest) if oldest is not None else 0,
                     "blocked": blocked is not None,
                     "blocked_sequence": blocked[0] if blocked else None,

@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from capabilities import VERSION
 from config import Rejected, _fields, _identifier, _integer, _read, load_policy, validate
+from health import Health
 
 
 def bindings(policy_path, candidate_path, local_path):
@@ -67,7 +68,7 @@ def bindings(policy_path, candidate_path, local_path):
     return config, hashlib.sha256(encoded).hexdigest(), db, journal
 
 
-def replay_one(journal, store, now_ms, pool=None, *, receipt=None):
+def replay_one(journal, store, now_ms, pool=None, *, receipt=None, notify=None):
     """A failed or ambiguous MySQL commit must leave the original envelope intact."""
     import storage
 
@@ -80,16 +81,15 @@ def replay_one(journal, store, now_ms, pool=None, *, receipt=None):
     if sample is not None:
         retain_head = False
         try:
+            action = "verified"
             try:
-                # A queued row may be reaching MySQL for the first time, even
-                # if another row has already triggered recovery.
                 in_flight = local(lambda: journal.needs_verification)
-                if in_flight and store.verify(sample):
-                    action = "verified"
-                else:
-                    store.append(sample)
+                if not (in_flight and store.verify(sample)):
                     action = "resubmitted" if in_flight else "first_write"
+                    store.append(sample)
             except storage.Conflict:
+                if notify:
+                    notify(None, sample, action)
                 # A conflict is terminal evidence. Persist the exact head before
                 # releasing it so TTL, restart, or a new revision cannot bypass it.
                 retain_head = True
@@ -103,6 +103,13 @@ def replay_one(journal, store, now_ms, pool=None, *, receipt=None):
                 error = storage.Conflict("observation_conflict")
                 error.replay_blocked = True
                 raise error from None
+            except storage.Unavailable:
+                if notify:
+                    notify("DB_DEGRADED", sample, action)
+                raise
+            # Count a completed attempt before a local ACK can fail.
+            if notify:
+                notify("OK", sample, action)
             # A local ACK failure must not undo a known MySQL result. Publish
             # the receipt to the caller even when this function raises.
             if receipt is not None:
@@ -129,12 +136,23 @@ def receipt_stats(journal, receipt):
         return None
 
 
+def delivery_detail(receipt):
+    sample = receipt["sample"]
+    action = {"verified": "verified", "resubmitted": "submitted", "first_write": "written"}[receipt["action"]]
+    detail = {"action": action, "observation_id": sample["observation_id"],
+              "sequence": sample["sequence"], "revision": sample["revision"], "committed": True}
+    if not receipt["journal_acked"]:
+        detail["ack_failed"] = True
+    return detail
+
+
 def replay_event(receipt, stats):
     sample = receipt["sample"]
     event = {"event": "replay", "observation_id": sample["observation_id"],
              "sequence": sample["sequence"], "revision": sample["revision"], "committed": True,
              "action": receipt["action"], "verified_only": receipt["verified_only"],
              "journal_acked": receipt["journal_acked"]}
+    event["delivery"] = delivery_detail(receipt)
     if stats is not None:
         event["journal"] = stats
     return event
@@ -143,17 +161,21 @@ def replay_event(receipt, stats):
 def report(event, as_json):
     if as_json:
         print(json.dumps(event, ensure_ascii=False, separators=(",", ":")), flush=True)
-    elif event["event"] == "activated":
+        return
+    if event["event"] == "activated":
         print(f"已激活 {event['probe_id']} 配置版本 {event['revision']} · {event['config_hash']}", flush=True)
     elif event["event"] == "observation":
         admission = "已入队" if event["accepted_by_journal"] else "拒绝入队"
         pending = event["unconfirmed"] if event["unconfirmed"] is not None else "未知"
+        detail = ""
+        if event.get("delivery", {}).get("action") == "written":
+            detail = f"· 已提交 配置版本 {event['revision']} "
         print(f"{event['target_id']} #{event['sequence']} {event['status']} ({event['reason']}) "
               f"· 最近有效 {event['last_valid_status'] or '未知'} · {event['freshness']} "
               f"· 最近成功时间(ms) {event['last_success_ms']} "
               f"· MySQL {event['database']} · 本次{'已确认' if event['committed'] else '未确认'} "
               f"· {admission} · 积压 {pending} "
-              f"· {event['observation_id']}", flush=True)
+              f"{detail}· {event['observation_id']}", flush=True)
     elif event["event"] == "replay":
         action = {"verified": "已确认原记录", "first_write": "积压记录已首次写入",
                   "resubmitted": "已补交"}[event["action"]]
@@ -162,13 +184,32 @@ def report(event, as_json):
         print(event["status"], event["reason"], "本机日志不可用，可能有数据缺口，已停止采样", flush=True)
     else:
         print(event["status"], event.get("reason", ""), flush=True)
-    if not as_json and event.get("journal_acked") is False:
+    if event.get("journal_acked") is False:
         print("MySQL 已确认，本机日志 ACK 未确认", flush=True)
-    if not as_json and "journal" in event:
+    if event.get("secondary_reason"):
+        print("附加错误", event["secondary_reason"], flush=True)
+    if "journal" in event:
         info = event["journal"]
         print(f"待补交 {info['pending']} · 最久等待(ms) {info['oldest_age_ms']} "
               f"· 容量拒收 {info['capacity_count']} · 过期 {info['expired_count']} "
               f"· 累计缺口 {info['gap_count']} · 原因 {info['last_gap'] or '无'}", flush=True)
+        if info.get("blocked"):
+            print(f"补交阻断 #{info['blocked_sequence']} · {info['blocked_reason']}", flush=True)
+        if "limit_bytes" in info:
+            print(f"日志主文件(B) {_reading(info['file_bytes'])}/{info['limit_bytes']} "
+                  f"· 回滚文件(B) {_reading(info['rollback_bytes'])} · TTL(ms) {info['ttl_ms']}", flush=True)
+    if "health" in event:
+        h = event["health"]
+        print(f"Probe {h['phase']} · 活动版本 {_reading(h['active_revision'])} "
+              f"· 运行(ms) {h['uptime_ms']} · CPU累计(ms) {_reading(h['cpu_ms'])} "
+              f"· 峰值内存(KiB) {_reading(h['peak_rss_kib'])} "
+              f"· 在途 {h['in_flight']}/{h['concurrency_limit']} 峰值 {h['peak_in_flight']} "
+              f"· 超时 {h['timeout_count']} · 并发满跳过 {h['skipped_count']} "
+              f"· MySQL {h['database']} · 已重试 {h['db_retry_count']} · 退避(ms) {h['retry_ms']}", flush=True)
+
+
+def _reading(value):
+    return "未知" if value is None else value
 
 
 class History:
@@ -199,11 +240,16 @@ def now_ms():
     return time.time_ns() // 1_000_000
 
 
-async def watch(config, sequence, previous, store, output, journal, pool):
+async def watch(config, sequence, previous, store, output, journal, pool, health=None):
     import scheduler
     import storage
     from journal import JournalError
 
+    if health is None:
+        health = Health(scheduler.CONCURRENCY)
+        health.database = "OK"
+        health.phase = "RUNNING"
+        health.revision = config["revision"]
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -218,12 +264,22 @@ async def watch(config, sequence, previous, store, output, journal, pool):
     # durable FIFO, never this display buffer, owns all delivery attempts.
     waiting = {}
 
+    def publish(event):
+        # A pending admission can finish before either task returns to watch.
+        if stop.is_set():
+            health.phase = "STOPPING"
+            health.retry_ms = 0
+        output(event)
+
+    def notify(status, sample, action):
+        loop.call_soon_threadsafe(health.database_reply, status, sample, action)
+
     def observation(sample, stats, *, committed=False, queued=True, **details):
         summary = histories[sample["target_id"]].record(sample, now_ms())
-        output({"event": "observation", **sample, **summary, "committed": committed,
-                "database": "DB_DEGRADED" if failures else "OK",
-                "unconfirmed": stats["pending"] if stats is not None else None,
-                "accepted_by_journal": queued, **({"journal": stats} if stats is not None else {}), **details})
+        publish({"event": "observation", **sample, **summary, "committed": committed,
+                 "database": health.database,
+                 "unconfirmed": stats["pending"] if stats is not None else None,
+                 "accepted_by_journal": queued, **({"journal": stats} if stats is not None else {}), **details})
 
     def flush_waiting(stats):
         for sample in waiting.values():
@@ -270,11 +326,14 @@ async def watch(config, sequence, previous, store, output, journal, pool):
             finally:
                 # Even if reading the journal fails, report the database fact.
                 if waiting.pop(row["sequence"], None) is not None:
-                    observation(row, stats, committed=True, journal_acked=receipt["journal_acked"])
+                    details = {"journal_acked": receipt["journal_acked"]}
+                    if not receipt["journal_acked"]:
+                        details["delivery"] = delivery_detail(receipt)
+                    observation(row, stats, committed=True, **details)
                 else:
                     if row["revision"] == config["revision"] and row["target_id"] in histories:
                         histories[row["target_id"]].record(row, now_ms())
-                    output(replay_event(receipt, stats))
+                    publish(replay_event(receipt, stats))
 
     async def drain():
         nonlocal failures, reported_gaps
@@ -283,17 +342,21 @@ async def watch(config, sequence, previous, store, output, journal, pool):
             if stop.is_set():
                 return
             wake.clear()
+            health.retry_ms = 0
             receipt = {}
             try:
-                await asyncio.to_thread(replay_one, journal, store, now_ms(), pool, receipt=receipt)
+                await asyncio.to_thread(replay_one, journal, store, now_ms(), pool, receipt=receipt, notify=notify)
             except storage.Unavailable:
                 failures = min(6, failures + 1)
                 backoff = random.uniform(0.125, 0.25) * 2 ** failures
                 async with display:
                     stats = await loop.run_in_executor(pool, journal.stats, now_ms())
+                    health.retry_ms = round(backoff * 1000)
                     flush_waiting(stats)
-                    output({"event": "recovery", "status": "DB_DEGRADED", "journal": stats,
-                            "retry_ms": round(backoff * 1000)})
+                    if stop.is_set():
+                        return
+                    publish({"event": "recovery", "status": "DB_DEGRADED", "journal": stats,
+                            "retry_ms": health.retry_ms})
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=backoff)
                 except TimeoutError:
@@ -312,16 +375,18 @@ async def watch(config, sequence, previous, store, output, journal, pool):
                     flush_waiting(stats)  # Expired before delivery.
                 if stats["gap_count"] > reported_gaps:
                     reported_gaps = stats["gap_count"]
-                    output({"event": "recovery", "status": "DB_DEGRADED" if failures else "OK",
+                    publish({"event": "recovery", "status": health.database,
                             "journal": stats})
 
     replay = asyncio.create_task(drain())
-    schedule = asyncio.create_task(scheduler.run(config["targets"], emit, stop))
+    schedule = asyncio.create_task(scheduler.run(config["targets"], emit, stop, health=health))
     tasks = (schedule, replay)
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop.set()
+        health.phase = "STOPPING"
+        health.retry_ms = 0
         store.close()
         # Wake idle delivery, interrupt MySQL via close(), and let both
         # workers finish any SQLite transaction and surface its result.
@@ -345,6 +410,7 @@ async def watch(config, sequence, previous, store, output, journal, pool):
 
 
 def serve(args):
+    import scheduler
     from journal import Journal, JournalError
 
     config, digest, db, options = bindings(args.policy[0], args.config, args.local[0])
@@ -358,8 +424,10 @@ def serve(args):
             raise
         raise Rejected("local.mysql", "missing_driver", "请使用包含数据库驱动的 Probe 归档") from None
 
+    health = Health(scheduler.CONCURRENCY)
+
     def output(event):
-        report(event, args.json)
+        report({**event, "health": health.snapshot()}, args.json)
 
     probe = config["probe_id"]
     # Linux abstract addresses disappear when the owning process exits.
@@ -372,6 +440,8 @@ def serve(args):
         audit = logging.getLogger("storage.audit")
         sink = logging.StreamHandler()
         audit.addHandler(sink)
+        preserve_error = False
+        detail = {}
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 journal = pool.submit(Journal, probe_id=probe, **options).result()
@@ -383,7 +453,8 @@ def serve(args):
                         # Reconcile the original delivery before activating a new revision.
                         receipt = {}
                         try:
-                            replay_one(journal, store, now_ms(), pool, receipt=receipt)
+                            replay_one(journal, store, now_ms(), pool, receipt=receipt,
+                                       notify=health.database_reply)
                         finally:
                             if receipt:
                                 stats = None
@@ -394,27 +465,44 @@ def serve(args):
                     if args.init_db:
                         store.initialize()
                     sequence = store.activate(probe, config["revision"], digest, config)
+                    health.database = "OK"
+                    health.revision = config["revision"]
                     sequence = max(sequence, pool.submit(lambda: journal.cursor).result())
                     previous = store.history(probe, config["revision"])
+                    health.phase = "RUNNING"
                     output({"event": "activated", "probe_id": probe, "revision": config["revision"],
                             "config_hash": digest, "sequence": sequence,
                             "journal": pool.submit(journal.stats, now_ms()).result()})
-                    asyncio.run(watch(config, sequence, previous, store, output, journal, pool))
+                    asyncio.run(watch(config, sequence, previous, store, output, journal, pool, health))
+                except (JournalError, storage.Conflict) as exc:
+                    preserve_error = isinstance(exc, JournalError) or getattr(exc, "replay_blocked", False)
+                    raise
                 finally:
-                    pool.submit(journal.close).result()
+                    try:
+                        pool.submit(journal.close).result()
+                    except JournalError:
+                        if not preserve_error:
+                            raise
+                        detail["secondary_reason"] = "journal_close_failed"
         except JournalError as exc:
+            health.phase = "FAILED"
+            health.retry_ms = 0
             blocked = exc.code == "blocked_observation_conflict"
             output({"event": "recovery",
                     "status": "FAILED" if blocked else "JOURNAL_ERROR",
-                    "reason": exc.code, "possible_gap": False if blocked else True})
+                    "reason": exc.code, "possible_gap": False if blocked else True, **detail})
             return 1
         except storage.Conflict as exc:
             if getattr(exc, "replay_blocked", False):
+                health.phase = "FAILED"
+                health.retry_ms = 0
                 output({"event": "recovery", "status": "FAILED",
-                        "reason": "blocked_observation_conflict", "possible_gap": False})
+                        "reason": "blocked_observation_conflict", "possible_gap": False, **detail})
                 return 1
             raise Rejected("config.revision", exc.code, "版本或观测与已有记录冲突") from None
         except storage.Unavailable:
+            health.phase = "FAILED"
+            health.database = "DB_DEGRADED"
             output({"event": "startup", "status": "DB_DEGRADED", "activated": None})
             return 1
         finally:

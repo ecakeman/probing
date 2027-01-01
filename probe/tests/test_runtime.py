@@ -1,5 +1,6 @@
 """Exercise the boundary between offline validation and an active schedule."""
 
+from contextlib import closing
 import io
 import json
 import os
@@ -95,8 +96,13 @@ class RuntimeTest(unittest.TestCase):
                     failure = store.initialize if initialize else store.activate
                     failure.side_effect = storage.Unavailable()
                     self.assertEqual(serve(self.args), 1)
-                self.assertEqual(json.loads(output.getvalue()),
-                                 {"event": "startup", "status": "DB_DEGRADED", "activated": None})
+                event = json.loads(output.getvalue())
+                health = event.pop("health")
+                self.assertEqual(event, {"event": "startup", "status": "DB_DEGRADED", "activated": None})
+                self.assertEqual(health["phase"], "FAILED")
+                self.assertEqual(health["database"], "DB_DEGRADED")
+                self.assertIsNone(health["active_revision"])
+                self.assertEqual(health["db_retry_count"], 0)
                 if initialize:
                     store.initialize.assert_called_once_with()
                     store.activate.assert_not_called()
@@ -213,7 +219,7 @@ class RuntimeTest(unittest.TestCase):
             def close(self):
                 release.set()
 
-        async def schedule(targets, emit, stop):
+        async def schedule(targets, emit, stop, *, health):
             result = dict(status="HEALTHY", reason="http_ok", http_status=200, duration_ms=0,
                           observed_ms=runtime.now_ms())
             try:
@@ -269,7 +275,8 @@ class RuntimeTest(unittest.TestCase):
                     result = serve(self.args)
             else:
                 result = serve(self.args)
-            return result, [json.loads(line) for line in out.getvalue().splitlines()], audit.getvalue()
+            lines = out.getvalue().splitlines()
+            return result, [json.loads(line) for line in lines] if self.args.json else lines, audit.getvalue()
 
     @staticmethod
     async def submit(emit, target):
@@ -296,7 +303,7 @@ class RuntimeTest(unittest.TestCase):
                     real_ack(queue, row)
                     complete.set()
 
-                async def schedule(targets, emit, stop):
+                async def schedule(targets, emit, stop, *, health):
                     await self.submit(emit, targets[0])
                     self.assertTrue(await asyncio.to_thread(complete.wait, 3))
                     stop.set()
@@ -312,9 +319,11 @@ class RuntimeTest(unittest.TestCase):
                 for key in ("observation_id", "sequence", "revision"):
                     self.assertEqual(replay[key], initial[key])
                 self.assertEqual(replay["action"], "verified" if same else "resubmitted")
+                self.assertEqual(replay["delivery"]["action"], "verified" if same else "submitted")
                 self.assertIs(replay["verified_only"], same)
                 self.assertIs(replay["committed"], True)
                 self.assertIs(replay["journal_acked"], True)
+                self.assertEqual(replay["health"]["db_retry_count"], int(not same))
                 self.assertEqual(replay["journal"]["pending"], 0)
                 with patch("sys.stdout", new_callable=io.StringIO) as out:
                     report(replay, False)
@@ -323,8 +332,9 @@ class RuntimeTest(unittest.TestCase):
     def test_first_write_of_a_row_queued_during_backoff_is_not_a_resubmission(self):
         import asyncio
 
-        for same in (True, False):
-            with self.subTest(same=same):
+        real_ack = journal.Journal.ack
+        for same, fail_second_ack in ((True, False), (False, False), (False, True)):
+            with self.subTest(same=same, fail_second_ack=fail_second_ack):
                 self.local["journal"]["path"] += "-next"
                 degraded, drained = asyncio.Event(), asyncio.Event()
                 writes, checks = [], []
@@ -338,6 +348,11 @@ class RuntimeTest(unittest.TestCase):
                     checks.append(row)
                     return same
 
+                def ack(queue, row):
+                    if fail_second_ack and row["sequence"] == 2:
+                        raise journal.JournalError("journal_io")
+                    real_ack(queue, row)
+
                 def capture(event, as_json):
                     report(event, as_json)
                     if event["event"] == "recovery" and event["status"] == "DB_DEGRADED":
@@ -345,16 +360,16 @@ class RuntimeTest(unittest.TestCase):
                     if event["event"] == "replay" and event["sequence"] == 2:
                         drained.set()
 
-                async def schedule(targets, emit, stop):
+                async def schedule(targets, emit, stop, *, health):
                     await self.submit(emit, targets[0])
                     await asyncio.wait_for(degraded.wait(), 3)
                     await self.submit(emit, targets[0])
                     await asyncio.wait_for(drained.wait(), 3)
                     stop.set()
 
-                with patch("runtime.report", capture):
+                with patch("runtime.report", capture), patch.object(journal.Journal, "ack", ack):
                     code, events, _ = self.run_service(schedule, append, verify=verify)
-                self.assertEqual(code, 0)
+                self.assertEqual(code, int(fail_second_ack))
                 a, b, first, second = [e for e in events if e["event"] in ("observation", "replay")]
                 self.assertEqual([e["sequence"] for e in (a, b, first, second)], [1, 2, 1, 2])
                 self.assertNotEqual(a["observation_id"], b["observation_id"])
@@ -373,8 +388,15 @@ class RuntimeTest(unittest.TestCase):
                     for key in ("observation_id", "sequence", "revision"):
                         self.assertEqual(replay[key], original[key])
                     self.assertIs(replay["committed"], True)
-                    self.assertIs(replay["journal_acked"], True)
-                self.assertEqual(second["journal"]["pending"], 0)
+                    self.assertEqual(replay["health"]["database"], "OK")
+                self.assertIs(first["journal_acked"], True)
+                self.assertIs(second["journal_acked"], not fail_second_ack)
+                self.assertEqual(second["journal"]["pending"], int(fail_second_ack))
+                if fail_second_ack:
+                    self.assertIs(second["delivery"]["ack_failed"], True)
+                    self.assertEqual(events[-1]["status"], "JOURNAL_ERROR")
+                    self.assertIs(events[-1]["possible_gap"], True)
+                    self.assertEqual(events[-1]["health"]["db_retry_count"], 1)
                 with patch("sys.stdout", new_callable=io.StringIO) as out:
                     report(second, False)
                 self.assertEqual(out.getvalue().splitlines()[0],
@@ -383,12 +405,16 @@ class RuntimeTest(unittest.TestCase):
                 self.assertIs(first["verified_only"], same)
                 self.assertEqual(second["action"], "first_write")
                 self.assertIs(second["verified_only"], False)
+                self.assertEqual(first["delivery"]["action"], "verified" if same else "submitted")
+                self.assertEqual(second["delivery"]["action"], "written")
+                self.assertEqual(first["health"]["db_retry_count"], int(not same))
+                self.assertEqual(second["health"]["db_retry_count"], int(not same))
 
     def test_indeterminate_delivery_during_backoff_stays_protected_past_ttl(self):
         import asyncio
         import storage
 
-        async def schedule(targets, emit, stop):
+        async def schedule(targets, emit, stop, *, health):
             await self.submit(emit, targets[0])
             await asyncio.sleep(0.1)
             clock[0] += 200
@@ -415,7 +441,7 @@ class RuntimeTest(unittest.TestCase):
     def test_journal_collision_audited_at_cli_without_payload(self):
         import storage
 
-        async def schedule(targets, emit, stop):
+        async def schedule(targets, emit, stop, *, health):
             await self.submit(emit, targets[0])
             await self.submit(emit, targets[0])
 
@@ -437,7 +463,7 @@ class RuntimeTest(unittest.TestCase):
             threading.Event().wait(0.2)
             raise storage.Unavailable()
 
-        async def schedule(targets, emit, stop):
+        async def schedule(targets, emit, stop, *, health):
             await self.submit(emit, targets[0])
             self.assertTrue(await asyncio.to_thread(blocked.wait, 1))
             stop.set()
@@ -448,6 +474,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(observations), 1)
         self.assertEqual(observations[0]["status"], "HEALTHY")
         self.assertIs(observations[0]["committed"], False)
+        self.assertFalse(any("delivery" in event for event in events))
 
     def test_recovery_text_distinguishes_admission_and_loss_reasons(self):
         stats = dict(pending=2, oldest_age_ms=30, gap_count=4, last_gap="ttl",
@@ -463,6 +490,45 @@ class RuntimeTest(unittest.TestCase):
         for label in ("已入队", "拒绝入队", "容量拒收 1", "过期 3", "配置版本 9"):
             self.assertIn(label, output.getvalue())
 
+    def test_first_event_after_stop_during_rejected_admission(self):
+        import asyncio
+        import threading
+
+        def reject(queue, sample, now):
+            entered.set()
+            self.assertTrue(resume.wait(3))
+            return False
+
+        async def schedule(targets, emit, stop, *, health):
+            pending = asyncio.create_task(self.submit(emit, targets[0]))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                self.assertFalse(pending.done())
+                stop.set()
+            finally:
+                resume.set()
+                await pending
+
+        for as_json in (True, False):
+            self.args.json = as_json
+            with self.subTest(as_json=as_json), patch.object(journal.Journal, "put", reject):
+                entered, resume = threading.Event(), threading.Event()
+                code, events, audit = self.run_service(schedule, self.fail)
+                self.assertEqual((code, audit), (0, ""))
+                if self.args.json:
+                    active, first = events
+                    self.assertEqual(active["health"]["phase"], "RUNNING")
+                    self.assertEqual(first["event"], "observation")
+                    self.assertIs(first["accepted_by_journal"], False)
+                    self.assertIs(first["committed"], False)
+                    self.assertEqual((first["health"]["phase"], first["health"]["retry_ms"]), ("STOPPING", 0))
+                else:
+                    self.assertEqual(len(events), 8)
+                    self.assertTrue(events[3].startswith("Probe RUNNING"))
+                    self.assertIn("本次未确认 · 拒绝入队", events[4])
+                    self.assertTrue(events[7].startswith("Probe STOPPING"))
+                    self.assertTrue(events[7].endswith("退避(ms) 0"))
+
     def test_cancel_during_journal_write_reports_the_admission(self):
         import asyncio
         import threading
@@ -477,7 +543,7 @@ class RuntimeTest(unittest.TestCase):
             resume.wait(2)
             return accepted
 
-        async def schedule(targets, emit, stop):
+        async def schedule(targets, emit, stop, *, health):
             task = asyncio.create_task(self.submit(emit, targets[0]))
             self.assertTrue(await asyncio.to_thread(written.wait, 1))
             stop.set()
@@ -509,8 +575,8 @@ class RuntimeTest(unittest.TestCase):
             jobs.append(asyncio.current_task())
             return dict(status="HEALTHY", reason="http_ok", http_status=200, duration_ms=1)
 
-        async def schedule(targets, emit, stop):
-            task = asyncio.create_task(run(targets, emit, stop))
+        async def schedule(targets, emit, stop, *, health):
+            task = asyncio.create_task(run(targets, emit, stop, health=health))
             try:
                 self.assertTrue(await asyncio.to_thread(writing.wait, 1))
                 stop.set()  # Same event as the SIGTERM handler.
@@ -533,17 +599,20 @@ class RuntimeTest(unittest.TestCase):
         import threading
         from journal import JournalError
 
-        writing = threading.Event()
+        writing, resume = threading.Event(), threading.Event()
 
         def fail_ack(*args):
             writing.set()
-            threading.Event().wait(0.15)
+            self.assertTrue(resume.wait(3))
             raise JournalError("journal_io")
 
-        async def schedule(targets, emit, stop):
+        async def schedule(targets, emit, stop, *, health):
             await self.submit(emit, targets[0])
-            self.assertTrue(await asyncio.to_thread(writing.wait, 1))
-            stop.set()
+            try:
+                self.assertTrue(await asyncio.to_thread(writing.wait, 2))
+                stop.set()
+            finally:
+                resume.set()
 
         with patch("journal.Journal.ack", fail_ack):
             code, events, _ = self.run_service(schedule, lambda _: None)
@@ -558,6 +627,23 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(rows[0]["database"], "OK")
         self.assertIs(rows[0]["journal_acked"], False)
         self.assertEqual(rows[0]["unconfirmed"], 1)
+        self.assertEqual(rows[0]["health"]["phase"], "STOPPING")
+        self.assertEqual(events[-1]["health"]["phase"], "FAILED")
+        self.assertEqual(events[-1]["health"]["db_retry_count"], 0)
+        self.assertEqual(events[-1]["health"]["database"], "OK")
+        self.assertNotIn("delivery", events[-1])
+        detail = rows[0]["delivery"]
+        self.assertEqual(detail["action"], "written")
+        self.assertEqual(detail["observation_id"], rows[0]["observation_id"])
+        self.assertTrue(detail["committed"])
+        self.assertTrue(detail["ack_failed"])
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            report(rows[0], False)
+        line, warning, *_ = out.getvalue().splitlines()
+        self.assertIn(f"{rows[0]['target_id']} #{rows[0]['sequence']} ", line)
+        self.assertIn(rows[0]["observation_id"], line)
+        self.assertIn(f"已提交 配置版本 {rows[0]['revision']}", line)
+        self.assertEqual(warning, "MySQL 已确认，本机日志 ACK 未确认")
 
     def test_local_failure_does_not_blame_database_for_undelivered_second_target(self):
         import asyncio
@@ -578,7 +664,7 @@ class RuntimeTest(unittest.TestCase):
                     started.set()
                     self.assertTrue(release.wait(3))
 
-                async def schedule(targets, emit, stop):
+                async def schedule(targets, emit, stop, *, health):
                     try:
                         await self.submit(emit, targets[0])
                         self.assertTrue(await asyncio.to_thread(started.wait, 2))
@@ -610,6 +696,10 @@ class RuntimeTest(unittest.TestCase):
                 self.assertIs(a["committed"], True)
                 self.assertIs(a["journal_acked"], not ack_failed)
                 self.assertIs(b["committed"], False)
+                self.assertNotIn("delivery", b)
+                self.assertNotIn("journal_acked", b)
+                self.assertEqual(events[-1]["health"]["db_retry_count"], 0)
+                self.assertEqual(events[-1]["health"]["database"], "OK")
                 self.assertEqual((a["database"], b["database"]), ("OK", "OK"))
                 for event in (a, b):
                     self.assertEqual(event["unconfirmed"], None if stats_failed else 2)
@@ -671,12 +761,17 @@ class RuntimeTest(unittest.TestCase):
                     store.append.assert_called_once_with(first)
                 self.assertEqual([e["event"] for e in events], ["replay", "activated"])
                 replay, active = events
+                self.assertEqual(replay["health"]["db_retry_count"], 0)
+                self.assertEqual(replay["health"]["phase"], "STARTING")
+                self.assertIsNone(replay["health"]["active_revision"])
+                self.assertNotIn("delivery", active)
                 self.assertEqual(active["revision"], 5)
                 for key in ("observation_id", "sequence", "revision"):
                     self.assertEqual(replay[key], first[key])
                 self.assertIs(replay["committed"], True)
                 self.assertIs(replay["journal_acked"], True)
                 self.assertEqual(replay["action"], "verified" if same else "resubmitted")
+                self.assertEqual(replay["delivery"]["action"], "verified" if same else "submitted")
                 self.assertIs(replay["verified_only"], same)
                 self.assertEqual(replay["journal"]["pending"], 0)
                 with patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -705,8 +800,15 @@ class RuntimeTest(unittest.TestCase):
 
     def test_cold_ack_and_stats_failure_still_reports_the_database_receipt(self):
         first, _ = self.prepare_delivery()
+        close = journal.Journal.close
+
+        def close_with_error(queue):
+            close(queue)
+            raise journal.JournalError("journal_close_failed")
+
         with (patch.object(journal.Journal, "ack", side_effect=journal.JournalError("journal_io")),
-              patch.object(journal.Journal, "stats", side_effect=journal.JournalError("journal_busy"))):
+              patch.object(journal.Journal, "stats", side_effect=journal.JournalError("journal_busy")),
+              patch.object(journal.Journal, "close", close_with_error)):
             code, events, store = self.cold_start(False)
         store.append.assert_called_once_with(first)
         self.assertEqual(code, 1)
@@ -716,6 +818,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertIs(replay["journal_acked"], False)
         self.assertNotIn("journal", replay)
         self.assertEqual((error["reason"], error["possible_gap"]), ("journal_io", True))
+        self.assertEqual(error["secondary_reason"], "journal_close_failed")
 
     def test_ambiguous_conflict_marker_never_certifies_a_complete_block(self):
         _, before = self.prepare_delivery(conflict=True)
@@ -747,6 +850,44 @@ class RuntimeTest(unittest.TestCase):
         code, events, _ = self.cold_start(False)
         self.assertEqual(code, 1)
         self.assertEqual((events[0]["status"], events[0]["possible_gap"]), ("FAILED", False))
+
+    def test_retry_count_tracks_the_fifo_head_across_read_errors_and_record_changes(self):
+        from health import Health
+        from runtime import replay_one
+        from unittest.mock import Mock
+        from uuid import uuid4
+
+        health = Health(4)
+        store = Mock()
+        store.append.side_effect = [storage.Unavailable(), storage.Unavailable(), None,
+                                    storage.Unavailable(), None]
+        store.verify.side_effect = [storage.Unavailable(), False, False, False]
+        with closing(journal.Journal(probe_id="runtime-test", **self.local["journal"])) as queue:
+            for seq in (1, 2):
+                sample = dict(observation_id=str(uuid4()), sequence=seq, probe_id="runtime-test",
+                              service_id="billing", target_id="api", revision=4, planned_ms=1,
+                              observed_ms=2, status="HEALTHY", reason="http_ok", http_status=200,
+                              duration_ms=1, stale_ms=2000)
+                self.assertTrue(queue.put(sample, 2))
+            receipt = {}
+            for expected in (0, 0, 1):
+                with self.assertRaises(storage.Unavailable):
+                    replay_one(queue, store, 3, receipt=receipt, notify=health.database_reply)
+                self.assertFalse(receipt)
+                self.assertEqual(health.retries, expected)
+            replay_one(queue, store, 3, receipt=receipt, notify=health.database_reply)
+            self.assertEqual(health.retries, 2)
+            self.assertEqual(receipt["action"], "resubmitted")
+            receipt = {}
+            with self.assertRaises(storage.Unavailable):
+                replay_one(queue, store, 3, receipt=receipt, notify=health.database_reply)
+            self.assertEqual(health.retries, 2)
+            self.assertFalse(receipt)
+            replay_one(queue, store, 3, receipt=receipt, notify=health.database_reply)
+            self.assertIsNone(replay_one(queue, store, 3, notify=health.database_reply))
+            self.assertEqual(health.retries, 3)
+            self.assertEqual([call.args[0]["sequence"] for call in store.append.call_args_list], [1, 1, 1, 2, 2])
+            self.assertEqual(store.verify.call_count, 4)
 
     def test_cold_accounting_failure_stops_new_revision_before_activation(self):
         import sqlite3
