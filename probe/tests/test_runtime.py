@@ -114,6 +114,39 @@ class RuntimeTest(unittest.TestCase):
                 watch.assert_not_called()
         self.args.init_db = True
 
+    def test_history_outage_survives_journal_close_failure(self):
+        self.save()
+        close = journal.Journal.close
+
+        def fail_close(queue):
+            close(queue)
+            raise journal.JournalError("journal_io")
+
+        for as_json in (True, False):
+            with (self.subTest(as_json=as_json), patch.dict(os.environ, PROBING_MYSQL_PASSWORD="fixture"),
+                  patch("storage.Store") as factory, patch("runtime.watch") as watch,
+                  patch.object(journal.Journal, "close", fail_close),
+                  patch("sys.stdout", new_callable=io.StringIO) as output):
+                self.args.json = as_json
+                store = factory.return_value
+                store.activate.return_value = 0
+                store.history.side_effect = storage.Unavailable()
+                self.assertEqual(serve(self.args), 1)
+                store.history.assert_called_once_with("runtime-test", 4)
+                watch.assert_not_called()
+                if as_json:
+                    error = json.loads(output.getvalue())
+                    self.assertEqual((error["status"], error["reason"]), ("JOURNAL_ERROR", "journal_io"))
+                    self.assertIs(error["possible_gap"], True)
+                    h = error["health"]
+                    self.assertEqual((h["phase"], h["database"], h["active_revision"]), ("FAILED", "DB_DEGRADED", 4))
+                else:
+                    error, health = output.getvalue().splitlines()
+                    self.assertIn("JOURNAL_ERROR journal_io", error)
+                    self.assertIn("可能有数据缺口", error)
+                    self.assertTrue(health.startswith("Probe FAILED"))
+                    self.assertIn("MySQL DB_DEGRADED", health)
+
     def test_startup_blocked_conflict_stops_before_activation_or_http(self):
         from journal import JournalError
 
@@ -518,6 +551,57 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(observations[0]["status"], "HEALTHY")
         self.assertIs(observations[0]["committed"], False)
         self.assertFalse(any("delivery" in event for event in events))
+
+    def test_stopping_during_old_delivery_reports_failure_without_new_observations(self):
+        import asyncio
+        import threading
+        from uuid import uuid4
+
+        row = dict(observation_id=str(uuid4()), probe_id="runtime-test", sequence=1, revision=3,
+                   target_id="api", service_id="billing", planned_ms=1000, observed_ms=1001,
+                   status="HEALTHY", reason="http_ok", http_status=200, duration_ms=1, stale_ms=2000)
+        for as_json in (True, False):
+            for cancelled in (False, True):
+                with self.subTest(as_json=as_json, cancelled=cancelled):
+                    self.args.json = as_json
+                    self.local["journal"]["path"] += "-next"
+                    options = dict(self.local["journal"], probe_id="runtime-test")
+                    with closing(journal.Journal(**options)) as queue:
+                        self.assertTrue(queue.put(row, now_ms()))
+                    entered, stopped = threading.Event(), threading.Event()
+
+                    def append(sample):
+                        self.assertEqual(sample, row)
+                        entered.set()
+                        self.assertTrue(stopped.wait(3))
+                        raise storage.Cancelled() if cancelled else storage.Unavailable()
+
+                    async def schedule(targets, emit, stop, *, health):
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                        stop.set()
+                        stopped.set()
+
+                    code, events, audit = self.run_service(schedule, append)
+                    self.assertEqual((code, audit), (0, ""))
+                    with closing(journal.Journal(**options)) as queue:
+                        self.assertTrue(queue.recovery_pending())
+                        self.assertEqual(queue.peek(now_ms()), row)
+                    if as_json:
+                        expected = ["activated"] if cancelled else ["activated", "recovery"]
+                        self.assertEqual([event["event"] for event in events], expected)
+                        if not cancelled:
+                            error = events[-1]
+                            self.assertEqual((error["status"], error["retry_ms"]), ("DB_DEGRADED", 0))
+                            self.assertEqual(error["journal"]["pending"], 1)
+                            h = error["health"]
+                            self.assertEqual((h["phase"], h["database"], h["retry_ms"]),
+                                             ("STOPPING", "DB_DEGRADED", 0))
+                    else:
+                        self.assertEqual(sum(line.startswith("DB_DEGRADED") for line in events), int(not cancelled))
+                        if not cancelled:
+                            self.assertTrue(events[-1].startswith("Probe STOPPING"))
+                            self.assertIn("MySQL DB_DEGRADED", events[-1])
+                            self.assertTrue(events[-1].endswith("退避(ms) 0"))
 
     def test_recovery_text_distinguishes_admission_and_loss_reasons(self):
         stats = dict(pending=2, oldest_age_ms=30, gap_count=4, last_gap="ttl",

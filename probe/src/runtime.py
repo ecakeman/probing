@@ -420,11 +420,17 @@ async def watch(config, sequence, previous, store, output, journal, pool, health
             except storage.Unavailable:
                 async with display:
                     stats = await worker.stats()
+                    # A failed backlog write may have no new observation to carry
+                    # the database verdict when shutdown cancels the first GET.
+                    had_waiting = bool(waiting)
                     flush_waiting(stats)
-                    if stop.is_set():
+                    stopping = stop.is_set()
+                    if not stopping or not had_waiting:
+                        publish({"event": "recovery", "status": "DB_DEGRADED",
+                                 "retry_ms": 0 if stopping else health.retry_ms,
+                                 **({"journal": stats} if stats is not None else {})})
+                    if stopping:
                         return
-                    publish({"event": "recovery", "status": "DB_DEGRADED", "journal": stats,
-                            "retry_ms": health.retry_ms})
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=backoff)
                 except TimeoutError:
@@ -537,6 +543,11 @@ def serve(args):
                             "config_hash": digest, "sequence": sequence,
                             "journal": pool.submit(journal.stats, now_ms()).result()})
                     asyncio.run(watch(config, sequence, previous, store, output, journal, pool, health))
+                except storage.Unavailable:
+                    # Journal cleanup can fail too. Its terminal report must still
+                    # reflect the database failure that preceded it.
+                    health.database = "DB_DEGRADED"
+                    raise
                 except (JournalError, storage.Conflict) as exc:
                     preserve_error = isinstance(exc, JournalError) or getattr(exc, "replay_blocked", False)
                     raise
@@ -565,7 +576,6 @@ def serve(args):
             raise Rejected("config.revision", exc.code, "版本或观测与已有记录冲突") from None
         except storage.Unavailable:
             health.phase = "FAILED"
-            health.database = "DB_DEGRADED"
             output({"event": "startup", "status": "DB_DEGRADED", "activated": None})
             return 1
         finally:
