@@ -83,7 +83,7 @@ flowchart LR
 
 #### 4.1.1 Probe 组件 CI 与依赖 PR
 
-项目负责人已授权按产品 §10 连续开发。P1-A 的规则已在 main 复验。P1-B/C 各自交付，沿用双平台检查和独审，不能把预验冒充主线验收。
+项目负责人已授权按产品 §10 连续开发。P1-A 的规则已在 main 复验。P1-B/C/D 各自交付，沿用双平台检查和独审，不能把预验冒充主线验收。
 
 - P1-A 要求完整的 `probe/src/{__main__,config,capabilities,diagnose}.py` 与 `probe/tests/test_probe.py`，同一实现 PR 可同步三份文档和 README，不能混改治理文件。A 只用 Python 3.12 标准库，无依赖安装。由 alert 负责，bot8 独立复核。
 - Ubuntu 24.04 amd64 必需检查运行 `/usr/bin/python3.12 -I .github/check_docs.py BASE HEAD --probe`（本地复跑命令；CI 用对应基线及合并结果 SHA）。无 Probe 时只报告规则验证；存在时即使只改文档也从提交提取源码，检查语法、编译警告和静态导入，再用 zipapp 构建临时 `probe.pyz`。不发布构建产物。
