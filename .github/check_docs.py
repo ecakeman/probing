@@ -38,14 +38,21 @@ P1B = {
     "probe/tests/test_storage.py", "probe/tests/test_mysql.py",
 }
 P1C = {"probe/src/journal.py", "probe/tests/test_journal.py", "probe/tests/test_replay.py"}
-PROBE = P1A | P1B | P1C
+P1D = {"probe/src/health.py", "probe/tests/test_health.py"}
 P1A_IDS = {"F-01", "F-02", "F-03", "F-06", "F-11", "R-03"}
 P1B_IDS = P1A_IDS | {"F-05", "R-01"}
 PHASES = {
     "P1-A": (P1A, P1A_IDS),
     "P1-B": (P1B, P1B_IDS),
     "P1-C": (P1C, P1B_IDS | {"R-02", "G-05", "G-06"}),
+    "P1-D": (P1D, P1B_IDS | {"R-02", "G-06"}),
 }
+# Delivery order defines the complete set of required predecessor files.
+PROBE = set()
+PREREQUISITES = {}
+for phase_name, (phase_files, _) in PHASES.items():
+    PREREQUISITES[phase_name] = PROBE.copy()
+    PROBE.update(phase_files)
 
 
 def require(condition, message):
@@ -120,8 +127,7 @@ def check(base, head):
         stage = next(name for name in reversed(PHASES) if (files | previous) & PHASES[name][0])
         group, required_ids = PHASES[stage]
         require(previous <= files, f"{stage} cannot remove the entire component or a batch")
-        prerequisites = {"P1-A": set(), "P1-B": P1A, "P1-C": P1A | P1B}
-        require(prerequisites[stage] <= previous, f"{stage} needs the preceding batch first")
+        require(PREREQUISITES[stage] <= previous, f"{stage} needs the preceding batch first")
         require(changed <= PROBE | set(DOCS) | {"README.md"},
                 f"Separate {stage} from CI and governance changes")
         require(phase == stage and acceptance == "§11.1、§11.2",
