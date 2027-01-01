@@ -6,6 +6,7 @@ import logging
 import socket
 import sys
 import threading
+import time
 
 import pymysql
 from pymysql.constants import ER
@@ -112,8 +113,7 @@ class Store:
         with self._guard:
             self._closed = True
             for stream in self._streams:
-                with contextlib.suppress(OSError):
-                    stream.interrupt()
+                stream.interrupt()
 
     @contextlib.contextmanager
     def _connected(self):
@@ -270,7 +270,7 @@ class Cancelled(Unavailable):
 
 
 class _Stream(socket.socket):
-    """Identify local shutdown at the socket, before the driver translates EOF/EPIPE."""
+    """Cancel between bounded waits, without manufacturing a socket error via shutdown."""
 
     def __init__(self, guard):
         super().__init__(socket.AF_UNIX)
@@ -278,24 +278,40 @@ class _Stream(socket.socket):
         self._interrupted = False
 
     def interrupt(self):
-        # Store.close holds the guard until shutdown has succeeded or failed.
-        self.shutdown(socket.SHUT_RDWR)
         self._interrupted = True
 
-    def _check_interrupted(self):
-        with self._guard:
-            if self._interrupted:
-                raise Cancelled(Cancelled.code) from None
+    def _transfer(self, deadline, operation, *args):
+        # Only the I/O owner touches the socket. A later close cannot change
+        # an EOF, transport error or expired driver deadline into cancellation.
+        timeout = self.gettimeout()
+        try:
+            while True:
+                with self._guard:
+                    if self._interrupted:
+                        raise Cancelled(Cancelled.code)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out")
+                self.settimeout(min(remaining, 0.05))
+                try:
+                    return operation(*args)
+                except TimeoutError as error:
+                    # Retry only our short wait, never a kernel ETIMEDOUT.
+                    if error.errno is not None or time.monotonic() >= deadline:
+                        raise
+        finally:
+            self.settimeout(timeout)
 
     def recv_into(self, *args):
-        count = super().recv_into(*args)
-        if not count:
-            self._check_interrupted()
-        return count
+        return self._transfer(time.monotonic() + self.gettimeout(), super().recv_into, *args)
 
-    def sendall(self, *args):
-        try:
-            super().sendall(*args)
-        except BrokenPipeError:
-            self._check_interrupted()
-            raise
+    def sendall(self, data, flags=0):
+        # A sendall timeout hides partial progress. Send only the remaining
+        # bytes on each attempt and retain one deadline for the whole packet.
+        deadline = time.monotonic() + self.gettimeout()
+        pending = memoryview(data).cast("B")
+        while pending:
+            sent = self._transfer(deadline, super().send, pending, flags)
+            if not sent:
+                raise ConnectionError("socket closed during write")
+            pending = pending[sent:]

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import socket
+import sys
 import tempfile
 import time
 import unittest
@@ -430,6 +431,62 @@ class StorageTest(unittest.TestCase):
                 finally:
                     store.close()
         self.assertNotIsInstance(failure.exception, storage.Cancelled)
+
+    def test_close_after_peer_failure_cannot_reclassify_the_socket_result(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            path = tmp + "/peer.sock"
+            server.bind(path)
+            server.listen(1)
+            for direction in ("read", "write"):
+                store = storage.Store(**(self.options | {"unix_socket": path}))
+                with self.subTest(direction=direction), store._connected() as stream:
+                    peer, _ = server.accept()
+                    peer.close()
+
+                    # Stop between the kernel result and its handling in Python.
+                    def close_after_io(frame, event, method):
+                        if event not in ("c_return", "c_exception") or method.__self__ is not stream:
+                            return
+                        if method.__name__ in ("recv_into", "send", "sendall"):
+                            store.close()
+
+                    previous = sys.getprofile()
+                    try:
+                        sys.setprofile(close_after_io)
+                        if direction == "read":
+                            self.assertEqual(stream.recv_into(bytearray(1)), 0)
+                        else:
+                            with self.assertRaises(BrokenPipeError):
+                                stream.sendall(b"x")
+                    finally:
+                        sys.setprofile(previous)
+                    self.assertTrue(store._closed)
+
+    def test_partial_writes_resume_once_and_blocked_write_cancels(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            path = tmp + "/slow.sock"
+            server.bind(path)
+            server.listen(1)
+            store = storage.Store(**(self.options | {"unix_socket": path}))
+            with store._connected() as stream, ThreadPoolExecutor(max_workers=1) as pool:
+                peer, _ = server.accept()
+                with peer:
+                    stream.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                    stream.settimeout(3)
+                    peer.settimeout(3)
+                    packet = bytes(range(251)) * 1024
+                    sent = pool.submit(stream.sendall, packet)
+                    with peer.makefile("rb") as reader:
+                        self.assertEqual(reader.read(len(packet)), packet)
+                    sent.result(timeout=1)
+                    self.assertEqual(stream.gettimeout(), 3)
+
+                    blocked = pool.submit(stream.sendall, packet)
+                    self.assertEqual(peer.recv(1), packet[:1])
+                    store.close()
+                    with self.assertRaises(storage.Cancelled):
+                        blocked.result(timeout=1)
+                    self.assertEqual(stream.gettimeout(), 3)
 
     def test_real_socket_failure_does_not_report_success_or_expose_credentials(self):
         missing = self.options["unix_socket"] + ".missing"
