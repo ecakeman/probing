@@ -105,8 +105,8 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertIn(f"格式版本 {caps['schema_version']}", output)
         self.assertIn(caps["version"], output)
-        self.assertEqual(caps["validation_providers"], ["http"])
-        self.assertEqual(caps["sampling_providers"], ["http"])
+        self.assertEqual(caps["validation_providers"], ["http", "https"])
+        self.assertEqual(caps["sampling_providers"], ["http", "https"])
         self.assertEqual(caps["sampling_scope"], "loopback_only")
         self.assertTrue(caps["offline"])
         result = self.cli("diagnose")
@@ -168,6 +168,10 @@ class ProbeTest(unittest.TestCase):
         self.config_doc["policy"] = self.policy_doc
         self.save()
         self.reject("unknown_field", "config")
+        self.config_doc.pop("policy")
+        self.request["trust_root"] = "/candidate/ca.pem"
+        self.save()
+        self.reject("unknown_field", "config.targets[0]")
 
     def test_bad_policy_rejected_before_use(self):
         for key, value, code, field in (

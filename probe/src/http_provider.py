@@ -135,8 +135,8 @@ async def _response(reader):
     return code
 
 
-async def check(target):
-    """Return only the observation summary. Evidence retention never changes read limits."""
+async def _check(target, provider, tls_context=None):
+    """Run one bounded loopback request with optional verified TLS."""
     loop = asyncio.get_running_loop()
     start = loop.time()
 
@@ -144,12 +144,13 @@ async def check(target):
         return {"status": status, "reason": reason, "http_status": code,
                 "duration_ms": int((loop.time() - start) * 1000)}
 
+    writer = None
     try:
         port = target["port"]
         request = _request(port, target["path"])
         expected = target["healthy_code"]
         timeout = target["budget"]["timeout_ms"]
-        if (target["provider"] != "http" or type(expected) is not int or not 200 <= expected <= 599
+        if (target["provider"] != provider or type(expected) is not int or not 200 <= expected <= 599
                 or type(timeout) is not int or not TIMEOUT_MS[0] <= timeout <= TIMEOUT_MS[1]):
             raise ValueError
     except (KeyError, TypeError, ValueError):
@@ -158,19 +159,40 @@ async def check(target):
     deadline = start + timeout / 1000
     try:
         async with asyncio.timeout_at(deadline):
-            reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=_LIMIT)
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", port, limit=_LIMIT, ssl=tls_context,
+                server_hostname="127.0.0.1" if tls_context is not None else None)
             try:
                 writer.write(request)
                 await writer.drain()
                 code = await _response(reader)
             finally:
                 writer.close()
-                with suppress(OSError):
-                    await writer.wait_closed()
+                if tls_context is None:
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                else:
+                    try:
+                        if await reader.read(1):
+                            raise ValueError
+                        await writer.wait_closed()
+                    except BaseException:
+                        writer.transport.abort()
+                        raise
         if loop.time() >= deadline:
             return result("UNAVAILABLE", "timeout")
     except TimeoutError:
+        if writer is not None:
+            writer.transport.abort()
+            with suppress(BaseException):
+                await writer.wait_closed()
         return result("UNAVAILABLE", "timeout")
+    except asyncio.CancelledError:
+        if writer is not None:
+            writer.transport.abort()
+            with suppress(BaseException):
+                await writer.wait_closed()
+        raise
     except _TooLarge:
         return result("UNAVAILABLE", "response_too_large")
     except (asyncio.IncompleteReadError, ValueError):
@@ -181,3 +203,8 @@ async def check(target):
     if code == expected:
         return result("HEALTHY", "http_ok", code)
     return result("UNHEALTHY", "http_status", code)
+
+
+async def check(target):
+    """Return only the observation summary for a plain HTTP target."""
+    return await _check(target, "http")

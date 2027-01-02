@@ -78,6 +78,7 @@ flowchart LR
 1. PR 工作流在 GitHub 托管的 Windows 与 Linux runner 上完成 lint、单元测试、构建及必要的集成测试；首发只测试 Windows 11 x64 与 Ubuntu 24.04 LTS amd64。
 2. 这类工作流不发布稳定包，不取得正式 release signing key，也不取得客户环境凭据。
 3. PR merge 后仍执行默认分支验证。构建脚本应可在本地和 CI 重现，避免把业务构建逻辑只藏在供应商特定工作流里。
+4. P1-E 组件归档验收在 Ubuntu 的禁网构建入口使用私有临时回环 TLS 证书，验证主机信任库和 IP 身份、连接至正常 TLS close 的单一总时限、取消和资源回收；关闭超时按已裁定选项 A 作为 UNAVAILABLE。证书及私钥不得进入归档、日志或仓库。
 
 公开仓库的标准 GitHub-hosted runner 当前对公开仓库免费。Release 文件的存储和下载量受托管平台政策约束，不能把“runner 免费”理解成所有 CDN 流量都没有成本。
 
@@ -87,11 +88,11 @@ flowchart LR
 
 - P1-A 要求完整的 `probe/src/{__main__,config,capabilities,diagnose}.py` 与 `probe/tests/test_probe.py`，同一实现 PR 可同步三份文档和 README，不能混改治理文件。A 只用 Python 3.12 标准库，无依赖安装。由 alert 负责，bot8 独立复核。
 - Ubuntu 24.04 amd64 必需检查运行 `/usr/bin/python3.12 -I .github/check_docs.py BASE HEAD --probe`（本地复跑命令；CI 用对应基线及合并结果 SHA）。无 Probe 时只报告规则验证；存在时即使只改文档也从提交提取源码，检查语法、编译警告和静态导入，再用 zipapp 构建临时 `probe.pyz`。不发布构建产物。
-- 检查器显式使用 UTF-8 输出验收编号。对产物执行 unittest（从发现测试到退出，警告按错误处理，测试和自检进程的标准错误须为空），必须发现并执行全部测试，零测试、跳过、预期失败、错误、超时或提前退出都不算成功。运行 `python3.12 -I -S -B -Werror probe.pyz diagnose --json`，无配置时本机自检成功返回 `status=ok`，`checks` 中 mysql 和 smtp 均为 `not_configured`。构建或任一步失败均阻断 Ubuntu 必需检查。Windows 只验证文档和范围。
+- 检查器显式使用 UTF-8 输出验收编号。对产物执行 unittest（从发现测试到退出，警告按错误处理，测试和自检进程的标准错误须为空），必须发现并执行全部测试，零测试、跳过、预期失败、错误、超时或提前退出都不算成功。运行 `python3.12 -I -S -B -Werror probe.pyz diagnose --json`，无配置时本机自检成功返回 `status=ok`，`checks` 中 mysql 和 smtp 均为 `not_configured`。构建或任一步失败均阻断 Ubuntu 必需检查。Windows runner 只验证文档和范围，不运行 Probe；P1-E Probe runtime 证据仅适用于 F-03 指定的 Ubuntu 24.04 LTS amd64，不代表 Windows 或 arm64 Probe runtime。
 - P1-B 在 A 上要求完整的 `probe/src/{runtime,scheduler,http_provider,storage}.py` 和 `probe/tests/{test_runtime,test_http,test_storage,test_mysql}.py`。P1-C 再要求 `probe/src/journal.py` 与 `probe/tests/{test_journal,test_replay}.py`。P1-D 仅新增 `probe/src/health.py` 和 `probe/tests/test_health.py`。P1-E 仅新增 `probe/src/https_provider.py` 和 `probe/tests/test_https.py`。各批单独登记，拒绝越级、整批删除、文件缺失、混改治理以及任一测试文件零发现。
 - 按交付顺序从文件列表推导前置条件。D 的直接基线必须已有完整 A/B/C；同一个 PR 补 C 并新增 D 或移除旧批次都须拒绝。D 和此前各批一样，规则 PR 只验证检查器和现有归档；D 实现 PR 必须通过健康测试和真实 HTTP、MySQL 断库恢复，并保留离线自检。
 - E 的直接基线必须已有完整 A/B/C/D。上述两个路径限定 E 首次交付时新增的文件。检查器允许修改已纳管的 Probe 源码和测试，拒绝同批补 D/E、跳过前序、缺依据、缺件、额外新增文件、空测试、删批或混改治理。例如 `probe/src/health.py` 已由 D 纳管，修改该文件能通过路径检查。独立复核须按产品 §10.2、§10.3 核对改动是否为 HTTPS 观测所需。
-- P0 规则 PR 复验真实 D 归档与离线自检。P1-E 实现 PR 按产品 §10.3 与 §11.1–2 验真实回环 HTTPS 和隔离 MySQL，临时测试证书与密钥不得进入归档或仓库。
+- P0 规则 PR 复验真实 D 归档与离线自检。P1-E 实现 PR 按产品 §10.3 与 §11.1–2 验真实回环 HTTPS 和隔离 MySQL，包括可信测试 CA 路径下 200/503、实际 OpenSSL 编译系统 CA 路径、子进程分别注入 `SSL_CERT_FILE` 和 `SSL_CERT_DIR` 的拒绝、错误信任与 IP 身份、握手失败/停滞、读取截止、正常 TLS close 及仅 close 超时、取消、响应上限、并发和无敏感泄露。隔离 MySQL 对照 HTTP 原计划同 revision/hash 重启、同 revision 更换 Provider 时零 GET、三张受影响表逐列逐行不变，以及 HTTPS 断库补交和双唯一键核账。关闭超时按选项 A 记 UNAVAILABLE 并保留最近有效状态；单测另保留正常 close 成功路径。临时测试证书与密钥不得进入归档或仓库。
 - 从 B 起，归档额外包含按 SHA-256 锁定的 PyMySQL 1.2.4 纯 Python wheel。Ubuntu 检查按镜像摘要启动一次性 MySQL 8.4，禁用网络，仅通过临时 Unix socket 和专用测试账号验证，退出清理。无需宿主机数据库或全局安装依赖。B 要验证启动断库时不启动调度或产出样本；运行中断库单独呈现 DB_DEGRADED；相同有效 revision/hash 经 MySQL 确认激活后恢复本版已提交目标历史、从该 Probe 跨 revision 的已提交最高序号续号。还覆盖真实回环 HTTP、提交前失败、提交后回执丢失、同内容幂等与双唯一键冲突；`committed=false` 代表未获确认，不能当作事务回滚或跨重启恢复承诺。B 不提供持久 recovery journal。C 另验私有 SQLite 单写者在线/重启恢复、双侧游标取较大（含空队领先）、精确 ACK、重放中断、冲突阻断、满额/TTL 缺口、停机入队与 ACK 迟报失败；异内容冲突须持久阻断队首并阻止 TTL、重启或换 revision 绕过，失败回退保留 journal 主文件、旁文件、游标、阻断标记和 gap，不能直接降级。C 的故障注入还须分别覆盖首次冲突 UPDATE 或 COMMIT 与旁文件同时失败、原位故障位写入失败仍尝试旁证、保护文件丢失或错配、阻断 INSERT 与真实 COMMIT 拒绝、完整旁文件字节但文件同步失败、目录同步失败、已有旁文件及 FileExists 不匹配、过 TTL 换 revision 冷启动，证明新激活与队尾交付均被阻止。交付保护先于 MySQL，完成凭据后于表提交和全部必要同步；未知/失败状态保留原始证据并报可能缺口。旁证布尔、浮点或解码后重复字段不得判为完整阻断。核对冷启重写仅一次报告原 ID、序号与原版本，只读确认不重写；已获数据库确认后本机 ACK 失败不得报数据库退化。A 退避期间入队的 B 先报未确认，A 只读核清或重提后，B 无需查证、仅写入一次。文本与 JSON 须按原 ID、序号和版本区分首次写入、只读确认和补交，每条仅报一次成功。双目标交错时分别注入 ACK、统计或两者故障，保留首错、各自回执与未清原件。实库回归在 MySQL COMMIT 与本机 ACK 之间保留受控边界，以两个唯一键逐项核对原 UUID、序号、13 字段和本机精确 ACK，重启后只读核验未决交付并验证下一序号；回滚、数据库关闭及连接退出失败不能遮蔽已识别冲突。缺驱动、库未就绪、用例未通过都阻断检查。
 - 需要回退时，未引入产品文件可另提 P0 PR 恢复旧规则；引入后先停止新调度并收尾在途数据库事务，保留活动 revision/hash、MySQL 已确认观测及状态，按 schema/版本兼容性修复或回退；二进制回退不回滚数据库。B 未确认写入与游标不保证跨重启保留。若更高版本已写入恢复日志，须完整保留日志主/旁文件、-guard、队列、游标和缺口状态；核对原 Probe、数据库及日志后以较高游标续号，原 ID/内容幂等重放并只在 MySQL 确认后清理；未核清时不得降到 B。遇全部记账通道拒写，须禁自动拉起，保全原目录、队首、游标及告警。无痕时不能靠冷启动判定冲突；恢复并核验介质后，按两种唯一键、原件和审计记录人工对账，明确处置和缺口后才可恢复，勿用空文件补建在途凭据。禁止直接删除整个组件以跳过检查；首次交付若必须整体撤回，先独立审查专门的撤回规则。
 
