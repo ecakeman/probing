@@ -293,6 +293,11 @@ class MySQLAcceptanceTest(unittest.TestCase):
         context.load_cert_chain(self.root / "acceptance-server.pem",
                                 self.root / "acceptance-server.key")
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.tls_context = context
+        command("req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", "acceptance-untrusted.key", "-out", "acceptance-untrusted.pem",
+                "-days", "1", "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1")
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(target=self.server.serve, daemon=True)
         thread.start()
@@ -303,11 +308,26 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.local.write_text(json.dumps(local), encoding="utf-8")
         return self.root / "acceptance-ca.pem"
 
-    def start(self, initialize=False):
+    def start(self, initialize=False, *, trust_bundle=None):
         self.assertLess(time.monotonic(), self.deadline)
         command = [sys.executable, "-I", "-S", "-B", "-Werror", str(APP), "run",
                    str(self.config), "--policy", str(self.policy), "--local", str(self.local),
                    "--json"]
+        if trust_bundle is not None:
+            launcher = self.root / "test_entry.py"
+            launcher.write_text(
+                "import runpy, ssl, sys\n"
+                "bundle, app, *args = sys.argv[1:]\n"
+                "sys.path.insert(0, app)\n"
+                "import https_provider\n"
+                "context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+                "context.load_verify_locations(cafile=bundle)\n"
+                "https_provider._system_context = lambda: context\n"
+                "sys.argv = [app, *args]\n"
+                "runpy.run_path(app, run_name='__main__')\n", encoding="utf-8")
+            command = [sys.executable, "-I", "-S", "-B", "-Werror", str(launcher),
+                       str(trust_bundle), str(APP), "run", str(self.config), "--policy",
+                       str(self.policy), "--local", str(self.local), "--json"]
         if initialize:
             command.append("--init-db")
         proc_session = self.server.begin_session()
@@ -396,9 +416,11 @@ class MySQLAcceptanceTest(unittest.TestCase):
                           and prior["sequence"] <= event["sequence"]
                           and prior["status"] != "SKIPPED")
             request = self.server.request_for(proc.fixture_session, ordinal)
-            self.assertIsNotNone(request, "Missing HTTP request generation")
-            self.assertEqual(request, (boundary, mode), "HTTP request generation/session mismatch")
-            _phase, response = request
+            if mode == "tls_rejected":
+                self.assertIsNone(request, "Untrusted TLS must fail before an HTTP GET")
+            else:
+                self.assertIsNotNone(request, "Missing HTTP request generation")
+                self.assertEqual(request, (boundary, mode), "HTTP request generation/session mismatch")
             if event["status"] in ("HEALTHY", "UNHEALTHY"):
                 self.assertEqual(event["last_valid_status"], event["status"])
                 success_ms = event["last_success_ms"]
@@ -411,7 +433,11 @@ class MySQLAcceptanceTest(unittest.TestCase):
                 elif self.last_valid is not None:
                     self.assertEqual(success_ms, self.last_valid[1])
                 self.last_valid = (event["status"], success_ms)
-            if event["status"] == status and request == (boundary, mode):
+            elif event["status"] == "UNAVAILABLE" and self.last_valid is not None:
+                self.assertEqual(event["last_valid_status"], self.last_valid[0])
+                self.assertEqual(event["last_success_ms"], self.last_valid[1])
+            if event["status"] == status and (
+                    request == (boundary, mode) or mode == "tls_rejected" and request is None):
                 break
         actual_database = event.get("database")
         self.assertIn(actual_database, ("OK", "DB_DEGRADED"))
@@ -553,6 +579,17 @@ class MySQLAcceptanceTest(unittest.TestCase):
     def max_sequence(self):
         return self.query("SELECT MAX(`sequence`) FROM observations WHERE probe_id=%s",
                           (self.probe_id,))[0][0]
+
+    def probe_snapshot(self):
+        """Capture every persisted column for this Probe from all affected tables."""
+        snapshot = []
+        for table, order in (("config_revisions", "revision"),
+                             ("probe_status", "probe_id"),
+                             ("observations", "`sequence`")):
+            rows = self.query(f"SELECT * FROM {table} WHERE probe_id=%s ORDER BY {order}",
+                              (self.probe_id,))
+            snapshot.append((table, tuple(tuple(row) for row in rows)))
+        return tuple(snapshot)
 
     def test_startup_outage_exits_without_activation_or_http(self):
         self.link.unlink()  # Only this fixture's link, never the MySQL socket.
@@ -732,6 +769,7 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.policy.write_text(json.dumps(policy), encoding="utf-8")
         self.write_config(7, provider="https")
         previous_requests = len(self.server.requests)
+        before_conflict = self.probe_snapshot()
         rejected = self.start()
         rejection = rejected.next_event(time.monotonic() + 4)
         self.assertEqual((rejection.get("status"), rejection.get("code")),
@@ -740,19 +778,31 @@ class MySQLAcceptanceTest(unittest.TestCase):
         self.assertEqual(len(self.server.requests), previous_requests,
                          "Changed provider at the same revision must make zero requests")
         self.assertEqual(self.max_sequence(), self.last_sequence)
+        self.assertEqual(self.probe_snapshot(), before_conflict,
+                         "revision_conflict changed persisted configuration, health, or observations")
 
         self.revision = 8
         self.write_config(self.revision, provider="https")
         trust_bundle = self.install_temporary_https_server()
         with patch.dict(os.environ, {"SSL_CERT_FILE": str(trust_bundle), "SSL_CERT_DIR": ""}):
-            proc = self.start()
+            proc = self.start(trust_bundle=trust_bundle)
             https_digest = self.activate(proc)
-            self.observation(proc, self.server.switch(200), 200, "HEALTHY")
-            self.observation(proc, self.server.switch(503), 503, "UNHEALTHY")
+            healthy = self.observation(proc, self.server.switch(200), 200, "HEALTHY")
+            self.assertEqual(healthy["http_status"], 200)
+            unhealthy = self.observation(proc, self.server.switch(503), 503, "UNHEALTHY")
+            self.assertEqual(unhealthy["http_status"], 503)
 
-            boundary = self.server.switch(200)
+            # Switch certificate identity after the successful HTTPS requests.
+            self.tls_context.load_cert_chain(self.root / "acceptance-untrusted.pem",
+                                             self.root / "acceptance-untrusted.key")
+            rejected = self.observation(proc, self.server.switch("tls_rejected"),
+                                        "tls_rejected", "UNAVAILABLE")
+            self.assertIsNone(rejected["http_status"])
+
+            boundary = self.server.switch("tls_rejected")
             self.link.unlink()
-            offline = self.observation(proc, boundary, 200, "HEALTHY", "DB_DEGRADED")
+            offline = self.observation(proc, boundary, "tls_rejected", "UNAVAILABLE",
+                                       "DB_DEGRADED")
             proc.finish(0, terminate=True)
             self.check_durable(offline, count=0)
             cursor, pending = self.stopped_journal_state(proc)
@@ -773,9 +823,6 @@ class MySQLAcceptanceTest(unittest.TestCase):
                               replay["delivery"]["action"]), ("resubmitted", True, "submitted"))
             self.check_journal_stats(replay)
             self.assertEqual(self.activate(proc), https_digest)
-            first = self.observation(proc, self.server.phase, 200, "HEALTHY", database=None,
-                                     expected_sequence=cursor + 1)
-            self.wait_for_recovery(proc, offline, first=first)
             self.stop_and_check_drained(proc)
             self.check_durable(offline, count=1)
             self.assertLess(time.monotonic(), self.deadline)

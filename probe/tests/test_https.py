@@ -1,11 +1,14 @@
 """Exercise verified HTTPS behavior with temporary loopback certificates."""
 
 import asyncio
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -82,7 +85,6 @@ class HttpsTests(unittest.IsolatedAsyncioTestCase):
         self.loop.set_exception_handler(expected_peer_abort)
 
     async def asyncTearDown(self):
-        self.loop.set_exception_handler(self.old_exception_handler)
         for release in self.releases:
             release.set()
         for server in self.servers:
@@ -91,6 +93,7 @@ class HttpsTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
         for server in self.servers:
             await asyncio.wait_for(server.wait_closed(), 2)
+        self.loop.set_exception_handler(self.old_exception_handler)
 
     def target(self, port, *, timeout=500, **changes):
         return {"service_id": "api", "target_id": "health", "provider": "https",
@@ -99,8 +102,54 @@ class HttpsTests(unittest.IsolatedAsyncioTestCase):
                 "stale_ms": 5000, **changes}
 
     def trust(self):
-        return patch.dict(os.environ, {"SSL_CERT_FILE": str(self.root / "ca.pem"),
-                                       "SSL_CERT_DIR": ""})
+        host = ssl.get_default_verify_paths()
+        fixture = host._replace(openssl_cafile=str(self.root / "ca.pem"), openssl_capath=None)
+        return patch.object(https_provider.ssl, "get_default_verify_paths", return_value=fixture)
+
+    def test_system_context_uses_compiled_host_ca_paths(self):
+        paths = ssl.get_default_verify_paths()
+        expected = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        expected.load_verify_locations(cafile=paths.openssl_cafile, capath=paths.openssl_capath)
+        expected_roots = sorted(hashlib.sha256(cert).digest() for cert in expected.get_ca_certs(binary_form=True))
+        with patch.dict(os.environ, {"SSL_CERT_FILE": str(self.root / "ca.pem"),
+                                     "SSL_CERT_DIR": str(self.root)}):
+            actual = https_provider._system_context()
+        actual_roots = sorted(hashlib.sha256(cert).digest() for cert in actual.get_ca_certs(binary_form=True))
+        self.assertEqual(actual_roots, expected_roots)
+        self.assertGreater(len(actual_roots), 0)
+        self.assertTrue(actual.check_hostname)
+        self.assertEqual(actual.verify_mode, ssl.CERT_REQUIRED)
+
+    async def test_caller_ca_overrides_are_ignored_in_fresh_subprocesses(self):
+        port = await self.tls_server()
+        cert_directory = self.root / "caller-ca-dir"
+        cert_directory.mkdir()
+        shutil.copyfile(self.root / "ca.pem", cert_directory / "caller-ca.pem")
+        self.command("rehash", str(cert_directory))
+        app = str(Path(https_provider.__file__).resolve().parent)
+        script = ("import asyncio, json, sys\n"
+                  f"sys.path.insert(0, {app!r})\n"
+                  "import https_provider\n"
+                  "target = {'provider': 'https', 'port': int(sys.argv[1]), 'path': '/health', "
+                  "'healthy_code': 200, 'budget': {'timeout_ms': 500}}\n"
+                  "print(json.dumps(asyncio.run(https_provider.check(target))))\n")
+        for variable, value in (("SSL_CERT_FILE", str(self.root / "ca.pem")),
+                                ("SSL_CERT_DIR", str(cert_directory))):
+            with self.subTest(variable=variable):
+                environment = os.environ.copy()
+                environment.pop("SSL_CERT_FILE", None)
+                environment.pop("SSL_CERT_DIR", None)
+                environment[variable] = value
+                child = await asyncio.to_thread(
+                    subprocess.run, [sys.executable, "-I", "-S", "-B",
+                                     "-c", script, str(port)],
+                    env=environment, capture_output=True, text=True, timeout=5, check=False)
+                self.assertEqual(child.returncode, 0, child.stderr)
+                self.assertEqual(child.stderr, "")
+                result = json.loads(child.stdout)
+                self.assertEqual((result["status"], result["http_status"]),
+                                 ("UNAVAILABLE", None))
+                self.assertNotIn("HEALTHY", child.stdout)
 
     async def tls_server(self, certificate="valid", *, behavior=None):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

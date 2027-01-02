@@ -291,7 +291,7 @@ SMTP relay 对 DATA 返回成功只代表该 SMTP server 接受责任并将尝�
 | 更新服务或镜像被攻破 | 签名元数据、hash/size、密钥分权/轮换、过期/回滚防护、可撤回版本、下载后本地验签；Feed 不向 Probe 下业务命令。 |
 | Client 断线、DB 不可达或 SMTP 失败被误判为目标故障 | 独立 Client connection、Probe、DB、SMTP health；记录 sequence/freshness；分别显示 DISCONNECTED/DEGRADED/UNAVAILABLE，不改写 Target 健康状态。 |
 
-HTTP/TLS 证书验证默认开启。P1-E 的固定回环 HTTPS 使用 Probe 主机信任库并验证 127.0.0.1 IP 身份；候选不能更换信任根或关闭校验。该 Provider 的连接、握手、请求、响应读取和正常 TLS close 共用目标总时限，期限耗尽记 UNAVAILABLE 并保留最近有效状态。跳过验证若作为兼容能力存在，应为显式、审计、限 Target 的例外，不能成为默认值。私有 IP 作为用户的内部监控目标本来可能合法，因此不应简单拒绝所有 private CIDR；正确的边界是已批准 Target、确切 egress scope、解析/重定向的逐跳验证和敏感基础设施显式授权。
+HTTP/TLS 证书验证默认开启。P1-E 的固定回环 HTTPS 在受支持的 Ubuntu Probe 上加载 OpenSSL 编译的系统 CA 文件/目录并验证 127.0.0.1 IP 身份；不采用进程 `SSL_CERT_FILE`、`SSL_CERT_DIR` 覆盖，候选也不能更换信任根或关闭校验。该 Provider 的连接、握手、请求、响应读取和正常 TLS close 共用目标总时限，期限耗尽记 UNAVAILABLE 并保留最近有效状态。跳过验证若作为兼容能力存在，应为显式、审计、限 Target 的例外，不能成为默认值。私有 IP 作为用户的内部监控目标本来可能合法，因此不应简单拒绝所有 private CIDR；正确的边界是已批准 Target、确切 egress scope、解析/重定向的逐跳验证和敏感基础设施显式授权。
 
 ### 7.2 最小权限运行
 
@@ -586,9 +586,9 @@ Phase 0 先按 §11.5 评审文档和 CI/CD 准备。各阶段依据项目负责
 
 #### 10.3 回环 HTTPS Provider（P1-E）
 
-P1-E 在完整 A/B/C/D 基线上单独增加 HTTPS Provider。仅允许管理员明确授权的本机回环目标和固定 GET；候选配置不得指定或改变信任根、关闭证书验证、放宽到任意 URL、跟随跳转或降级为明文，且既有 HTTP 配置保持兼容。Probe 使用主机信任库验证证书链，并以 127.0.0.1 校验 IP 地址身份。连接、TLS 握手、请求、响应读取及正常 TLS close 共用目标总时限。主人已裁定选项 A，完整 HTTP 响应之后的正常 TLS close 仍受同一截止约束；若期限耗尽，本次结果为 UNAVAILABLE，保留最近有效目标状态。信任失败、身份不符、握手失败或任一阶段超时均按 UNAVAILABLE 处理。可信端点的 HTTP 状态按目标期望判定。
+P1-E 在完整 A/B/C/D 基线上单独增加 HTTPS Provider。仅允许管理员明确授权的本机回环目标和固定 GET；候选配置不得指定或改变信任根、关闭证书验证、放宽到任意 URL、跟随跳转或降级为明文，且既有 HTTP 配置保持兼容。Ubuntu Probe 使用 OpenSSL 编译的系统 CA 文件和目录验证证书链，忽略进程 `SSL_CERT_FILE`、`SSL_CERT_DIR`，并以 127.0.0.1 校验 IP 地址身份。连接、TLS 握手、请求、响应读取及正常 TLS close 共用目标总时限。主人已裁定选项 A，完整 HTTP 响应之后的正常 TLS close 仍受同一截止约束；若期限耗尽，本次结果为 UNAVAILABLE，保留最近有效目标状态。信任失败、身份不符、握手失败或任一阶段超时均按 UNAVAILABLE 处理。可信端点的 HTTP 状态按目标期望判定。
 
-P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_https.py`。接入 HTTPS 所需的能力声明、配置校验、调度、健康统计及相关测试可在已纳管的 Probe 文件中修改，沿用 §10.1 的目标授权与预算和 §10.2 的统计口径。归档验收覆盖可信 200/503、错误信任与 IP 身份、握手失败和超时、读取与关闭截止、取消、响应限制、并发及无敏感细节泄露；隔离 MySQL 验证样本落库、断库补交和核账，并复验原 HTTP 同版重启与同版异内容拒绝。测试证书与私钥只在临时目录生成并在用例结束时清理。
+P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_https.py`。接入 HTTPS 所需的能力声明、配置校验、调度、健康统计及相关测试可在已纳管的 Probe 文件中修改，沿用 §10.1 的目标授权与预算和 §10.2 的统计口径。Ubuntu Probe 归档验收覆盖可信 CA 源下的回环 200/503、错误信任与 IP 身份、隔离子进程 `SSL_CERT_FILE`/`SSL_CERT_DIR` 覆盖拒绝、握手失败和超时、读取与关闭截止、取消、响应限制、并发及无敏感细节泄露；隔离 MySQL 验证样本落库、断库补交和核账，并逐列快照复验同版执行计划冲突无 GET、无 config_revisions/probe_status/observations 持久变化。测试证书与私钥只在临时目录生成并在用例结束时清理。
 
 ### Phase 2：与 Client 的客户网内协议
 
@@ -620,7 +620,7 @@ P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_h
 
 ### 11.1 功能与数据
 
-- [ ] P1-E 由真实归档入口执行固定回环 HTTPS。可信 200/503 分别按预期状态分类；信任链、IP SAN、握手、请求、读取及正常 TLS close 共同受目标总时限约束。完整响应后的 close 超时独立断言 UNAVAILABLE、最近有效状态保留和有界耗时，并保留 close 正常成功用例。验证既有 HTTP 同 revision/hash 重启仍能运行，同版改变 Provider/执行计划在任何 GET 前拒绝；可信 HTTPS 结果写入隔离 MySQL，断库时记入恢复日志，恢复后以双唯一键核对原记录、补交 ACK 和后续序号。
+- [ ] P1-E 在 Ubuntu 24.04 amd64 Probe 归档中执行固定回环 HTTPS。测试夹具的明确系统 CA 源接受有 127.0.0.1 IP SAN 的可信端点 200/503，实际系统编译 CA 路径只取 OpenSSL 默认文件/目录且不受 caller `SSL_CERT_FILE`/`SSL_CERT_DIR` 影响；分别在新子进程注入临时 CA 后仍拒绝。错误 IP/CA 继续为 UNAVAILABLE。信任链、握手、请求、读取及正常 TLS close 共同受目标总时限约束。完整响应后的 close 超时独立断言 UNAVAILABLE、最近有效状态保留和有界耗时，并保留 close 正常成功用例。验证既有 HTTP 同 revision/hash 重启仍能运行，同版改变 Provider/执行计划在任何 GET 前拒绝；拒绝前后逐列比较该 Probe 在 config_revisions、probe_status 和 observations 的所有持久字段及行数。验证 HTTPS 结果写入隔离 MySQL，断库时记入恢复日志，恢复后以双唯一键核对原记录、补交 ACK 和后续序号。
 
 - [ ] P1-D 在健康回环目标上对照断库、重启和恢复，按双键核对原 13 字段。文本与 JSON 逐件区分只读确认、积压首次写入、补交和未确认。多件等候输出或入队未返回时置停，逐件核对编号和首条收尾输出，覆盖已入队和已拒收后统计拒读。队首受保护后发 SIGTERM，对照本机取消、已降级、连接失败，以及读写已失败但尚未上报时置停，核对已知状态、未确认、重试、退避与重启核账。MySQL 确认后本机 ACK 失败仍报告原件、版本、动作、数据库事实、重试数及日志告警，核对停写、首错和唯一终报。
 
@@ -638,7 +638,7 @@ P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_h
 
 ### 11.2 安全与性能
 
-- [ ] P1-E 仅通过系统信任库校验由 127.0.0.1 连接的回环 HTTPS；候选输入不能提供信任根、跳过验证、任意 URL、redirect 或明文降级。失败结果不泄漏证书内容、密钥、请求头或原始异常；临时证书与私钥在受限本机夹具结束后清理。
+- [ ] P1-E Ubuntu Probe 仅通过 OpenSSL 编译的系统 CA 文件/目录校验由 127.0.0.1 连接的回环 HTTPS，不采纳 caller CA 环境变量；候选输入不能提供信任根、跳过验证、任意 URL、redirect 或明文降级。失败结果不泄漏证书内容、密钥、请求头或原始异常；临时证书与私钥在受限本机夹具结束后清理。
 
 - [ ] P1-D 对照单位、周期、未知与实测零，按实际负载核查在途峰值、超时、满槽跳过、积压及容量拒收。A 退避期间入队的 B 在 A 核清或补交后只首写一次，沿用累计重试数。展示不额外触发业务查写、日志统计或过期清理。
 
@@ -685,7 +685,7 @@ P1-E 首次实现仅新增 `probe/src/https_provider.py` 与 `probe/tests/test_h
 | D-03 | 工程定标，不在现在反复问 | DB outage recovery journal | SQLite 只保存 Probe 本机有界、可重放的未提交 envelope/cursor；成功写回 MySQL 后清理，空间/TTL 超限明确暴露 gap。不要让 Client/其他主机直接访问 WAL 文件。容量测试后确定具体字节与 TTL。 |
 | D-04 | v1 默认已定 | Client→Probe 连接 | 首发默认 SSH `-L` 到 Probe loopback API，SSH 只开放受限转发；LAN/VPN TLS API 留作后续。更新通道的同一决定已写在更新方案第 13.1 节。工程需验证部署环境的路由、host-key pinning 与权限，不要再把“SSH 还是 LAN”当成未知产品问题。 |
 | D-05 | 已确认，不再询问 | 首发 OS、架构和安装方式 | Windows 11 x64 Client（MSIX/App Installer）；Ubuntu 24.04 LTS amd64 Probe（`.deb` + systemd），后续 Ubuntu LTS 经验证再加入。 |
-| D-06 | 已核实；建议首版范围 | Provider 与业务输入 | 主动探测默认限定 HTTP(S)、TCP、DNS；P1-E 的 HTTPS 只固定连接已授权的 127.0.0.1，使用主机信任库验证证书链与 IP 身份，候选不改信任根。不含 ICMP（额外 Linux capability）、Docker socket 或 Kubernetes RBAC。应用主动推送的 AppEvent 是独立 Event Gateway，需自己的身份、事件 schema、幂等和速率/大小限制；无首发场景前不开放。Docker/Kubernetes 后续按最小权限和真实环境测试增加。 |
+| D-06 | 已核实；建议首版范围 | Provider 与业务输入 | 主动探测默认限定 HTTP(S)、TCP、DNS；P1-E 的 HTTPS 只固定连接已授权的 127.0.0.1，Ubuntu Probe 使用 OpenSSL 编译系统 CA 文件/目录验证证书链与 IP 身份，不读 caller `SSL_CERT_FILE`/`SSL_CERT_DIR`，候选不改信任根。不含 ICMP（额外 Linux capability）、Docker socket 或 Kubernetes RBAC。应用主动推送的 AppEvent 是独立 Event Gateway，需自己的身份、事件 schema、幂等和速率/大小限制；无首发场景前不开放。Docker/Kubernetes 后续按最小权限和真实环境测试增加。 |
 | D-07 | 已核实；建议默认本地独立模型包 | RAG/模型部署 | Probe `.deb` 提供诊断/RAG runtime 与 adapter，不内置大型权重；模型以单独、签名、版本化 artifact 发布，客户可选在线下载或离线导入，默认不配置远程模型/Embedding endpoint。Embedding/模型更换需按 model ID、维度和索引版本重建/兼容检查。通过 Ubuntu 24.04 amd64 负载和中文资料召回 spike 定型号、RAM/磁盘下限和许可证；候选模型的许可证不能外推到其他模型。 |
 | D-08 | 方向清楚，配置细节后定 | SMTP 连接 | 邮件由 Probe 通过客户的 SMTP relay 出站发送，TLS 必需，凭据只留在 Probe 客户边界；具体 relay auth、发件域与 secret store 选择在 SMTP 配置实现前确定。 |
 | D-09 | 产品意图明确，默认可先实现 | 邮件内容与去重 | 目标是故障提醒运维、运维再用 Client 查看详情。建议默认通知 Episode open/recovered 和可行动的 Probe/DB/SMTP 健康事件，去重/抑制，邮件仅脱敏摘要；收件人由客户配置。更细的频率、维护窗口可后续调整。 |
